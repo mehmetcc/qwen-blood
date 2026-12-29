@@ -1,0 +1,221 @@
+namespace qwen_blood
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    provide { qwen_blood.metal_ffi.MetalC, qwen_blood.http_server.HttpC } {
+        run_cli()
+    }
+}
+
+priv fn write_stdout_or_log(bytes: [u8]) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("[qwen-blood] stdout write error")
+    }
+}
+
+priv fn run_cli() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    qwen_blood.metal_ffi.MetalC,
+    qwen_blood.http_server.HttpC,
+} {
+    let t_start_ns = std.sys.Clock.now()
+    let raw_args = std.os.args()
+    let opts = qwen_blood.cli.parse_args(raw_args)
+
+    if !opts.parse_error.is_empty() {
+        std.sys.Stdio.eprintln("[qwen-blood] CLI error: ${opts.parse_error}")
+        return 2
+    }
+    if opts.show_help || opts.model_dir.is_empty() {
+        write_stdout_or_log(qwen_blood.cli.usage_text())
+        return if opts.show_help { 0 } else { 2 }
+    }
+
+    let swap_before = qwen_blood.metal_ffi.MetalC.swap_used_bytes()
+
+    let tok = qwen_blood.tokenizer.load_tokenizer(opts.model_dir) catch {
+        qwen_blood.tokenizer.TokenizerError { message } => {
+            std.sys.Stdio.eprintln("[qwen-blood] tokenizer error: $message")
+            return 1
+        }
+    }
+
+    let model = qwen_blood.model.load_model(opts.model_dir, opts.shader_path, opts.ctx_size) catch {
+        qwen_blood.model.ModelError { message } => {
+            std.sys.Stdio.eprintln("[qwen-blood] model error: $message")
+            return 1
+        }
+    }
+    defer model.destroy()
+
+    let t_loaded_ns = std.sys.Clock.now()
+
+    if opts.serve {
+        qwen_blood.http_server.serve_openai(mut model, tok, opts.port, opts.enable_thinking)
+        return 0
+    }
+
+    // Build prompt
+    let prompt_text = if opts.raw_prompt {
+        opts.prompt.clone()
+    } else {
+        let msgs: Vec<qwen_blood.tokenizer.ChatMessage> = []
+        if !opts.system_prompt.is_empty() {
+            msgs.push(qwen_blood.tokenizer.ChatMessage {
+                role: "system",
+                content: opts.system_prompt.clone(),
+            })
+        }
+        msgs.push(qwen_blood.tokenizer.ChatMessage {
+            role: "user",
+            content: opts.prompt.clone(),
+        })
+        qwen_blood.tokenizer.format_chat_prompt(msgs, opts.enable_thinking)
+    }
+
+    let prompt_ids = tok.encode(prompt_text, true)
+    if prompt_ids.is_empty() {
+        std.sys.Stdio.eprintln("[qwen-blood] prompt encoded to 0 tokens")
+        return 1
+    }
+    if prompt_ids.len() > model.max_ctx.to_u64() {
+        std.sys.Stdio.eprintln("[qwen-blood] prompt length (${prompt_ids.len()}) exceeds --ctx-size (${model.max_ctx})")
+        return 1
+    }
+
+    // Pre-allocate sampler state (used when temperature > 0.0; greedy uses GPU argmax)
+    let sampler_cfg = if opts.temperature <= 0.0 {
+        qwen_blood.sampler.SamplerConfig.greedy()
+    } else {
+        qwen_blood.sampler.SamplerConfig {
+            temperature: opts.temperature,
+            top_k: 0,
+            top_p: 1.0,
+            seed: opts.seed,
+        }
+    }
+    let vocab_n = model.cfg.vocab_size.to_u64()
+    let sampler_st = qwen_blood.sampler.SamplerState.new(sampler_cfg, vocab_n)
+    let logits_host: Vec<f32> = Vec.with_capacity(if opts.temperature > 0.0 { vocab_n } else { 0 })
+    if opts.temperature > 0.0 {
+        for _ in 0u64..vocab_n { logits_host.push(0.0) }
+    }
+
+    // Prefill
+    let t_pp_start = std.sys.Clock.now()
+    let next_tok: u32 = 0
+    for i in 0u64..prompt_ids.len() {
+        let is_last = (i + 1) == prompt_ids.len()
+        let (t, _, rc) = model.step_token_greedy(prompt_ids[i], is_last)
+        if rc != 0 {
+            std.sys.Stdio.eprintln("[qwen-blood] prefill failed at token $i (rc=$rc)")
+            return 1
+        }
+        if is_last {
+            if opts.temperature > 0.0 {
+                qwen_blood.metal_ffi.read_f32(model.scratch_buf, model.scratch.off_logits, mut logits_host.items.slice_mut(0, vocab_n)) catch {
+                    qwen_blood.metal_ffi.MetalError { message } => {
+                        std.sys.Stdio.eprintln("[qwen-blood] logits read error: $message")
+                        return 1
+                    }
+                }
+                next_tok = sampler_st.sample(logits_host)
+            } else {
+                next_tok = t
+            }
+        }
+    }
+    let t_first_tok = std.sys.Clock.now()
+
+    // Decode (streaming to stdout; avoid extra wasted step on final token)
+    let gen_ids: Vec<u32> = Vec.with_capacity(opts.max_tokens.to_u64())
+    let stream_buf = std.bytes.Bytes.with_capacity(64)
+    let total_gpu_ns: u64 = 0
+    let decode_steps: u64 = 0
+
+    let t_tg_start = std.sys.Clock.now()
+    for gi in 0u32..opts.max_tokens {
+        if next_tok == tok.im_end_id || next_tok == tok.eos_id || next_tok == model.cfg.eos_token_id {
+            break
+        }
+        gen_ids.push(next_tok)
+        tok.decode_token_bytes(next_tok, true, mut stream_buf)
+        if stream_buf.view_of().is_valid_utf8() {
+            write_stdout_or_log(stream_buf.view_of())
+            stream_buf.clear()
+        }
+        if gi + 1 == opts.max_tokens || model.pos >= model.max_ctx {
+            break
+        }
+        let (t, gpu_ns, rc) = model.step_token_greedy(next_tok, true)
+        if rc != 0 {
+            std.sys.Stdio.eprintln("[qwen-blood] decode failed at step $gi (rc=$rc)")
+            return 1
+        }
+        total_gpu_ns += gpu_ns
+        decode_steps += 1
+        if opts.temperature > 0.0 {
+            qwen_blood.metal_ffi.read_f32(model.scratch_buf, model.scratch.off_logits, mut logits_host.items.slice_mut(0, vocab_n)) catch {
+                qwen_blood.metal_ffi.MetalError { message } => {
+                    std.sys.Stdio.eprintln("[qwen-blood] logits read error: $message")
+                    return 1
+                }
+            }
+            next_tok = sampler_st.sample(logits_host)
+        } else {
+            next_tok = t
+        }
+    }
+    if !stream_buf.is_empty() {
+        write_stdout_or_log(stream_buf.view_of())
+    }
+    write_stdout_or_log("\n")
+    let t_tg_end = std.sys.Clock.now()
+
+    if opts.dump_tokens {
+        let tb = std.bytes.Bytes.with_capacity(gen_ids.len() * 8)
+        tb.push_str("[tokens]")
+        for i in 0u64..gen_ids.len() {
+            tb.push_byte(' ')
+            tb.push_u64(gen_ids[i].to_u64())
+        }
+        std.sys.Stdio.eprintln(tb.to_str() ?? "")
+    }
+
+    if opts.bench {
+        let load_ms = (t_loaded_ns - t_start_ns) / 1_000_000
+        let ttft_ms = (t_first_tok - t_start_ns) / 1_000_000
+        let pp_ns = t_first_tok - t_pp_start
+        let pp_ms = pp_ns / 1_000_000
+        let pp_tok_s_x10 = if pp_ns > 0 { (prompt_ids.len() * 10_000_000_000) / pp_ns } else { 0 }
+        let tg_ns = t_tg_end - t_tg_start
+        let tg_ms = tg_ns / 1_000_000
+        let footprint_mb = qwen_blood.metal_ffi.MetalC.phys_footprint() / 1_048_576
+        let swap_after = qwen_blood.metal_ffi.MetalC.swap_used_bytes()
+        let swap_delta_mb = if swap_after > swap_before { (swap_after - swap_before) / 1_048_576 } else { 0 }
+        let tg_tok_s_x10 = if tg_ns > 0 { (decode_steps * 10_000_000_000) / tg_ns } else { 0 }
+        // Effective bandwidth assuming ~5.45 GB active text weights per decode token on 100 GB/s M3 roofline
+        let bw_gbs_x10 = (tg_tok_s_x10 * 545) / 1000
+        let gpu_ms = total_gpu_ns / 1_000_000
+
+        std.sys.Stdio.eprintln("[bench] load=${load_ms}ms ttft=${ttft_ms}ms pp=${prompt_ids.len()}tok(${pp_ms}ms, ${pp_tok_s_x10 / 10}.${pp_tok_s_x10 % 10} tok/s) tg=${decode_steps}steps/${gen_ids.len()}tok(${tg_ms}ms, gpu=${gpu_ms}ms, ${tg_tok_s_x10 / 10}.${tg_tok_s_x10 % 10} tok/s, ~${bw_gbs_x10 / 10}.${bw_gbs_x10 % 10} GB/s = ${bw_gbs_x10 / 10}% of 100 GB/s M3 roofline) phys=${footprint_mb}MB swap_delta=${swap_delta_mb}MB")
+    }
+    0
+}
+
+test "cli parser handles flags cleanly" {
+    let args: Vec<str> = ["--model", "/tmp/m", "--ctx-size", "16384", "--max-tokens", "64", "--enable-thinking", "--bench"]
+    let parsed = qwen_blood.cli.parse_args(args)
+    assert parsed.model_dir == "/tmp/m"
+    assert parsed.ctx_size == 16384
+    assert parsed.max_tokens == 64
+    assert parsed.enable_thinking
+    assert parsed.bench
+}

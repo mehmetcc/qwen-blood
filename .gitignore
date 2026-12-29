@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/qwen_blood
+/qwen-blood
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

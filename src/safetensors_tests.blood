@@ -1,0 +1,135 @@
+namespace qwen_blood.safetensors
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+test "parse real Qwen3.5-9B MLX 4-bit config.json" {
+    let json = r#"{
+        "model_type": "qwen3_5",
+        "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+        "tie_word_embeddings": false,
+        "text_config": {
+            "attn_output_gate": true,
+            "eos_token_id": 248044,
+            "full_attention_interval": 4,
+            "head_dim": 256,
+            "hidden_size": 4096,
+            "intermediate_size": 12288,
+            "layer_types": [
+                "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                "linear_attention", "linear_attention", "linear_attention", "full_attention"
+            ],
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "max_position_embeddings": 262144,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 8,
+            "num_key_value_heads": 4,
+            "rms_norm_eps": 1e-06,
+            "vocab_size": 248320,
+            "rope_parameters": {
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25
+            }
+        }
+    }"#
+    let cfg = qwen_blood.config.parse_config_json(json)?
+    assert cfg.hidden_size == 4096
+    assert cfg.intermediate_size == 12288
+    assert cfg.num_hidden_layers == 8
+    assert cfg.num_attention_heads == 16
+    assert cfg.num_key_value_heads == 4
+    assert cfg.head_dim == 256
+    assert cfg.rotary_dim == 64
+    assert cfg.attn_output_gate
+    assert cfg.linear_num_key_heads == 16
+    assert cfg.linear_num_value_heads == 32
+    assert cfg.count_linear_layers() == 6
+    assert cfg.count_full_layers() == 2
+    assert cfg.quant.bits == 4
+    assert cfg.quant.group_size == 64
+    assert cfg.quant.mode == "affine"
+}
+
+test "parse synthetic safetensors binary header" {
+    let hdr_raw = r#"{"__metadata__":{"format":"mlx"},"w.weight":{"dtype":"U32","shape":[2,8],"data_offsets":[0,64]},"w.scales":{"dtype":"BF16","shape":[2,1],"data_offsets":[64,68]}}"#
+    // Pad header with trailing spaces so data_base = 8 + header_len is 8-byte aligned (matching real safetensors)
+    let hdr_b = std.bytes.Bytes.new()
+    hdr_b.push_str(hdr_raw)
+    while (hdr_b.len() % 8) != 0 {
+        hdr_b.push_byte(' ')
+    }
+    let hdr = hdr_b.to_str()?
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(hdr.len())
+    b.push_str(hdr)
+    for _ in 0u64..68u64 {
+        b.push_byte(0)
+    }
+    let tensors = parse_safetensors_bytes(b)?
+    assert tensors.len() == 2
+    let .Some(w) = tensors.get_view("w.weight") else { assert false; return }
+    assert w.dtype is .U32
+    assert w.shape.len() == 2
+    assert w.shape[0] == 2
+    assert w.shape[1] == 8
+    assert w.data_offset == 8 + hdr.len()
+    assert (w.data_offset % 4) == 0
+    assert w.nbytes == 64
+
+    let .Some(sc) = tensors.get_view("w.scales") else { assert false; return }
+    assert sc.dtype is .BF16
+    assert sc.data_offset == 8 + hdr.len() + 64
+    assert sc.nbytes == 4
+
+    // Also verify unaligned U32 offset is rejected by alignment guard
+    let bad_b = std.bytes.Bytes.new()
+    let bad_hdr = r#"{"w":{"dtype":"U32","shape":[1],"data_offsets":[0,4]}} "# // len=55 -> 8+55=63 (not 4B aligned)
+    bad_b.push_u64_le(bad_hdr.len())
+    bad_b.push_str(bad_hdr)
+    for _ in 0u64..4u64 { bad_b.push_byte(0) }
+    let bad_res = try parse_safetensors_bytes(bad_b)
+    assert bad_res.is_err()
+}
+
+test "bf16 and f16 conversion accuracy" {
+    // 1.0 in bf16 = 0x3F80, -2.5 in bf16 = 0xC020
+    assert abs_f32(bf16_to_f32(0x3F80) - 1.0) < 1.0e-6
+    assert abs_f32(bf16_to_f32(0xC020) - (-2.5)) < 1.0e-6
+    // 1.0 in f16 = 0x3C00, -0.5 in f16 = 0xB800, 0.0 = 0x0000
+    assert abs_f32(f16_to_f32(0x3C00) - 1.0) < 1.0e-6
+    assert abs_f32(f16_to_f32(0xB800) - (-0.5)) < 1.0e-6
+    assert abs_f32(f16_to_f32(0x0000)) < 1.0e-9
+}
+
+test "MLX 4-bit affine dequantization nibble order and group_size=64" {
+    // 64 elements = 8 uint32 words, 1 group
+    // Pack word 0 with nibbles 0,1,2,3,4,5,6,7 => 0x76543210
+    // Pack words 1..7 with 0xFEDCBA98
+    let packed = std.bytes.Bytes.new()
+    packed.push_u32_le(0x76543210)
+    for _ in 1u64..8u64 {
+        packed.push_u32_le(0xFEDCBA98)
+    }
+    // scale = 0.5 (bf16: 0x3F00), bias = -2.0 (bf16: 0xC000)
+    let scales = std.bytes.Bytes.new()
+    scales.push_u16_le(0x3F00)
+    let biases = std.bytes.Bytes.new()
+    biases.push_u16_le(0xC000)
+
+    let out: Vec<f32> = []
+    dequantize_q4_affine_row(packed, scales, biases, DType.BF16, 64, 64, mut out)?
+    assert out.len() == 64
+    // nibble 0: 0 * 0.5 - 2.0 = -2.0
+    assert abs_f32(out[0] - (-2.0)) < 1.0e-6
+    // nibble 7: 7 * 0.5 - 2.0 = 1.5
+    assert abs_f32(out[7] - 1.5) < 1.0e-6
+    // word 1 nibble 0 = 8: 8 * 0.5 - 2.0 = 2.0
+    assert abs_f32(out[8] - 2.0) < 1.0e-6
+    // word 1 nibble 7 = 15: 15 * 0.5 - 2.0 = 5.5
+    assert abs_f32(out[15] - 5.5) < 1.0e-6
+}

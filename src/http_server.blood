@@ -1,0 +1,237 @@
+namespace qwen_blood.http_server
+
+pub extern service HttpC {
+    fn listen(port: u16) -> i32 = "qb_http_listen"
+    fn accept(listen_fd: i32) -> i32 = "qb_http_accept"
+    fn read_req(fd: i32, @ptr mut buf: [u8], cap: u64) -> i64 = "qb_http_read_req"
+    fn write_all(fd: i32, @ptr data: [u8], len: u64) -> i32 = "qb_http_write_all"
+    fn close(fd: i32) = "qb_http_close"
+}
+
+priv fn send_json_response(fd: i32, status: str, body: str) needs { HttpC } {
+    let resp = std.bytes.Bytes.with_capacity(body.len() + 256)
+    resp.push_str("HTTP/1.1 ")
+    resp.push_str(status)
+    resp.push_str("\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ")
+    resp.push_u64(body.len())
+    resp.push_str("\r\nConnection: close\r\n\r\n")
+    resp.push_str(body)
+    let _ = HttpC.write_all(fd, resp.view_of(), resp.len())
+}
+
+priv fn find_body_offset(raw: [u8], n: u64) -> Option<u64> {
+    if n < 4 { return .None }
+    for i in 0u64..(n - 3) {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn build_chat_completion_json(
+    model_name: str,
+    content: str,
+    finish_reason: str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(content.len() + 320)
+    b.push_str(r#"{"id":"chatcmpl-qwen-blood","object":"chat.completion","model":"#)
+    std.json.push_str_with(mut b, model_name, std.json.PutStrOptions {})
+    b.push_str(r#","choices":[{"index":0,"message":{"role":"assistant","content":"#)
+    std.json.push_str_with(mut b, content, std.json.PutStrOptions {})
+    b.push_str(r#"},"finish_reason":"#)
+    std.json.push_str_with(mut b, finish_reason, std.json.PutStrOptions {})
+    b.push_str(r#"}],"usage":{"prompt_tokens":"#)
+    b.push_u64(prompt_tokens)
+    b.push_str(r#","completion_tokens":"#)
+    b.push_u64(completion_tokens)
+    b.push_str(r#","total_tokens":"#)
+    b.push_u64(prompt_tokens + completion_tokens)
+    b.push_str("}}")
+    b.to_str() ?? "{}"
+}
+
+pub fn serve_openai(
+    mut model: qwen_blood.model.QwenModel,
+    tok: qwen_blood.tokenizer.Tokenizer,
+    port: u16,
+    default_thinking: bool,
+) needs { HttpC, qwen_blood.metal_ffi.MetalC, std.sys.Stdio } {
+    let lfd = HttpC.listen(port)
+    if lfd < 0 {
+        std.sys.Stdio.eprintln("[qwen-blood] failed to listen on 127.0.0.1:$port (rc=$lfd)")
+        return
+    }
+    defer HttpC.close(lfd)
+    std.sys.Stdio.eprintln("[qwen-blood] OpenAI-compatible server listening on http://127.0.0.1:$port")
+
+    let req_buf: Vec<u8> = Vec.with_capacity(262_144)
+    for _ in 0u64..262_144u64 { req_buf.push(0) }
+
+    loop () {
+        let cfd = HttpC.accept(lfd)
+        if cfd < 0 { break }
+        let n_raw = HttpC.read_req(cfd, mut req_buf.items.slice_mut(0, 262_144), 262_144)
+        if n_raw == -2 {
+            send_json_response(cfd, "413 Payload Too Large", r#"{"error":"payload_too_large"}"#)
+            HttpC.close(cfd)
+            continue()
+        }
+        if n_raw <= 0 {
+            HttpC.close(cfd)
+            continue()
+        }
+        let n = n_raw.to_u64()
+        let raw_slice = req_buf.view_of()[0..n]
+
+        // Quick route dispatch
+        let first_line_end = loop (i: u64 = 0) {
+            if i >= n || raw_slice[i] == '\r' || raw_slice[i] == '\n' { break i }
+            continue(i + 1)
+        }
+        let req_line = std.text.from_utf8_lossy(raw_slice[0..first_line_end])
+
+        if req_line.starts_with("GET /health") {
+            send_json_response(cfd, "200 OK", r#"{"status":"ok"}"#)
+            HttpC.close(cfd)
+            continue()
+        }
+        if req_line.starts_with("GET /v1/models") {
+            send_json_response(cfd, "200 OK", r#"{"object":"list","data":[{"id":"Qwen3.5-9B","object":"model"}]}"#)
+            HttpC.close(cfd)
+            continue()
+        }
+        if !req_line.starts_with("POST /v1/chat/completions") {
+            send_json_response(cfd, "404 Not Found", r#"{"error":"not_found"}"#)
+            HttpC.close(cfd)
+            continue()
+        }
+
+        let .Some(body_off) = find_body_offset(raw_slice, n) else {
+            send_json_response(cfd, "400 Bad Request", r#"{"error":"missing_body"}"#)
+            HttpC.close(cfd)
+            continue()
+        }
+        let body_bytes = raw_slice[body_off..n]
+        let cur = std.json.Cursor.new(body_bytes)
+        let model_name = cur.str_or("model", "Qwen3.5-9B") catch { std.json.Bad { .. } => "Qwen3.5-9B" }
+        let max_tokens = (cur.u64_or("max_tokens", 512) catch { std.json.Bad { .. } => 512 }).to_u32()
+        let enable_thinking = cur.bool_or("enable_thinking", default_thinking) catch { std.json.Bad { .. } => default_thinking }
+
+        let msgs: Vec<qwen_blood.tokenizer.ChatMessage> = []
+        let msgs_opt = cur.opt_field("messages") catch { std.json.Bad { .. } => .None }
+        if msgs_opt is .Some(m_arr) {
+            let mc = m_arr
+            while (mc.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(item) {
+                let role = item.str_or("role", "user") catch { std.json.Bad { .. } => "user" }
+                let content_opt = item.opt_str("content") catch { std.json.Bad { .. } => .None }
+                let content = content_opt ?? ""
+                msgs.push(qwen_blood.tokenizer.ChatMessage { role, content })
+            }
+        }
+
+        if msgs.is_empty() {
+            send_json_response(cfd, "400 Bad Request", r#"{"error":"empty_messages"}"#)
+            HttpC.close(cfd)
+            continue()
+        }
+
+        let prompt_str = qwen_blood.tokenizer.format_chat_prompt(msgs, enable_thinking)
+        let prompt_ids = tok.encode(prompt_str, true)
+        if prompt_ids.is_empty() {
+            send_json_response(cfd, "400 Bad Request", r#"{"error":"empty_prompt_tokens"}"#)
+            HttpC.close(cfd)
+            continue()
+        }
+        if prompt_ids.len() > model.max_ctx.to_u64() {
+            send_json_response(cfd, "400 Bad Request", r#"{"error":"prompt_exceeds_ctx_size"}"#)
+            HttpC.close(cfd)
+            continue()
+        }
+
+        let temperature = (cur.f64_or("temperature", 0.0) catch { std.json.Bad { .. } => 0.0 }).to_f32()
+        let top_p = (cur.f64_or("top_p", 1.0) catch { std.json.Bad { .. } => 1.0 }).to_f32()
+        let vocab_n = model.cfg.vocab_size.to_u64()
+        let sampler_cfg = qwen_blood.sampler.SamplerConfig {
+            temperature,
+            top_k: 0,
+            top_p,
+            seed: 42,
+        }
+        let sampler_st = qwen_blood.sampler.SamplerState.new(sampler_cfg, vocab_n)
+        let logits_host: Vec<f32> = Vec.with_capacity(if temperature > 0.0 { vocab_n } else { 0 })
+        if temperature > 0.0 {
+            for _ in 0u64..vocab_n { logits_host.push(0.0) }
+        }
+
+        model.reset_state()
+        let next_tok: u32 = 0
+        let step_err: i32 = 0
+        for pi in 0u64..prompt_ids.len() {
+            let is_last = (pi + 1) == prompt_ids.len()
+            let (t, _, rc) = model.step_token_greedy(prompt_ids[pi], is_last)
+            if rc != 0 {
+                step_err = rc
+                break
+            }
+            if is_last {
+                if temperature > 0.0 {
+                    let read_res = try qwen_blood.metal_ffi.read_f32(model.scratch_buf, model.scratch.off_logits, mut logits_host.items.slice_mut(0, vocab_n))
+                    if read_res is .Err(_) {
+                        step_err = -200
+                        break
+                    }
+                    next_tok = sampler_st.sample(logits_host)
+                } else {
+                    next_tok = t
+                }
+            }
+        }
+        if step_err != 0 {
+            send_json_response(cfd, "500 Internal Server Error", r#"{"error":"inference_prefill_failed"}"#)
+            HttpC.close(cfd)
+            continue()
+        }
+
+        let gen_ids: Vec<u32> = Vec.with_capacity(max_tokens.to_u64())
+        let finish_reason = "length"
+        for gi in 0u32..max_tokens {
+            if next_tok == tok.im_end_id || next_tok == tok.eos_id || next_tok == model.cfg.eos_token_id {
+                finish_reason = "stop"
+                break
+            }
+            gen_ids.push(next_tok)
+            if gi + 1 == max_tokens || model.pos >= model.max_ctx {
+                break
+            }
+            let (t, _, rc) = model.step_token_greedy(next_tok, true)
+            if rc != 0 {
+                step_err = rc
+                break
+            }
+            if temperature > 0.0 {
+                let read_res = try qwen_blood.metal_ffi.read_f32(model.scratch_buf, model.scratch.off_logits, mut logits_host.items.slice_mut(0, vocab_n))
+                if read_res is .Err(_) {
+                    step_err = -200
+                    break
+                }
+                next_tok = sampler_st.sample(logits_host)
+            } else {
+                next_tok = t
+            }
+        }
+        if step_err != 0 {
+            send_json_response(cfd, "500 Internal Server Error", r#"{"error":"inference_decode_failed"}"#)
+            HttpC.close(cfd)
+            continue()
+        }
+
+        let reply = tok.decode(gen_ids, true)
+        let json_body = build_chat_completion_json(model_name, reply, finish_reason, prompt_ids.len(), gen_ids.len())
+        send_json_response(cfd, "200 OK", json_body)
+        HttpC.close(cfd)
+        continue()
+    }
+}

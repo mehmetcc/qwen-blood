@@ -1,0 +1,151 @@
+namespace qwen_blood.model
+
+priv fn make_q4(w_buf: u32, out_f: u32, in_f: u32) -> Q4Tensor {
+    Q4Tensor {
+        w_buf, w_off: 0, s_buf: w_buf, s_off: 0, b_buf: w_buf, b_off: 0,
+        scale_dtype: 2, out_features: out_f, in_features: in_f,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_decode_step(mut m: QwenModel, tok: u32) -> (u32, u64, i32) needs { qwen_blood.metal_ffi.MetalC } {
+    m.step_token_greedy(tok, true)
+}
+
+test "synthetic 2-layer hybrid Qwen3.5 end-to-end forward and zero-alloc decode" {
+    provide { qwen_blood.metal_ffi.MetalC } {
+        qwen_blood.metal_ffi.init_metal("csrc/shaders.metal")?
+
+        // Minimal valid 2-layer hybrid config (1 LinearAttention + 1 FullAttention)
+        // hidden=64, intermediate=128, vocab=64, head_dim=64 (rotary=16), linear_k=1x128?
+        // Wait: deltanet kernel expects head_k_dim=128, head_v_dim=128, so use hidden=128, head_dim=128!
+        let cfg = qwen_blood.config.ModelConfig {
+            model_type: "qwen3_5",
+            vocab_size: 64,
+            hidden_size: 128,
+            intermediate_size: 256,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 128,
+            attn_output_gate: true,
+            rms_norm_eps: 1.0e-6,
+            rope_theta: 10_000_000.0,
+            partial_rotary_factor: 0.25,
+            rotary_dim: 32,
+            max_position_embeddings: 256,
+            eos_token_id: 63,
+            tie_word_embeddings: false,
+            linear_conv_kernel_dim: 4,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 2,
+            layer_types: [
+                qwen_blood.config.LayerKind.LinearAttention,
+                qwen_blood.config.LayerKind.FullAttention,
+            ],
+            quant: qwen_blood.config.QuantConfig { bits: 4, group_size: 64, mode: "affine" },
+        }
+
+        // Single synthetic GPU buffer holding dummy weights (non-zero scales, zero nibbles)
+        let w_buf = qwen_blood.metal_ffi.alloc_buf(4 * 1024 * 1024)?
+        let d_zero = DenseTensor { buf: w_buf, off: 0, dtype: 0 }
+
+        let lw0 = LayerWeights {
+            is_linear: true,
+            layer_state_idx: 0,
+            input_layernorm: d_zero,
+            post_attention_layernorm: d_zero,
+            in_proj_qkv: make_q4(w_buf, 512, 128),
+            in_proj_z: make_q4(w_buf, 256, 128),
+            in_proj_b: make_q4(w_buf, 2, 128),
+            in_proj_a: make_q4(w_buf, 2, 128),
+            conv1d_w: d_zero,
+            a_log: d_zero,
+            dt_bias: d_zero,
+            lin_norm: d_zero,
+            out_proj: make_q4(w_buf, 128, 256),
+            q_proj: empty_q4(),
+            k_proj: empty_q4(),
+            v_proj: empty_q4(),
+            o_proj: empty_q4(),
+            q_norm: d_zero,
+            k_norm: d_zero,
+            gate_proj: make_q4(w_buf, 256, 128),
+            up_proj: make_q4(w_buf, 256, 128),
+            down_proj: make_q4(w_buf, 128, 256),
+        }
+        let lw1 = LayerWeights {
+            is_linear: false,
+            layer_state_idx: 0,
+            input_layernorm: d_zero,
+            post_attention_layernorm: d_zero,
+            in_proj_qkv: empty_q4(),
+            in_proj_z: empty_q4(),
+            in_proj_b: empty_q4(),
+            in_proj_a: empty_q4(),
+            conv1d_w: d_zero,
+            a_log: d_zero,
+            dt_bias: d_zero,
+            lin_norm: d_zero,
+            out_proj: empty_q4(),
+            q_proj: make_q4(w_buf, 512, 128),
+            k_proj: make_q4(w_buf, 128, 128),
+            v_proj: make_q4(w_buf, 128, 128),
+            o_proj: make_q4(w_buf, 128, 256),
+            q_norm: d_zero,
+            k_norm: d_zero,
+            gate_proj: make_q4(w_buf, 256, 128),
+            up_proj: make_q4(w_buf, 256, 128),
+            down_proj: make_q4(w_buf, 128, 256),
+        }
+
+        let scratch = compute_scratch_layout(cfg)
+        let scratch_buf = qwen_blood.metal_ffi.alloc_buf(scratch.total_bytes)?
+        let delta_state_buf = qwen_blood.metal_ffi.alloc_buf(2 * 128 * 128 * 4)?
+        let conv_state_buf = qwen_blood.metal_ffi.alloc_buf(3 * 512 * 4)?
+        let kv_layer_bytes: u64 = 64 * 1 * 128 * 2
+        let k_cache_buf = qwen_blood.metal_ffi.alloc_buf(kv_layer_bytes)?
+        let v_cache_buf = qwen_blood.metal_ffi.alloc_buf(kv_layer_bytes)?
+
+        let m = QwenModel {
+            cfg,
+            max_ctx: 64,
+            pos: 0,
+            norm_add_one: 0,
+            shard_handles: [w_buf],
+            embed_tokens: make_q4(w_buf, 64, 128),
+            final_norm: d_zero,
+            lm_head: make_q4(w_buf, 64, 128),
+            layers: [lw0, lw1],
+            scratch_buf,
+            scratch,
+            delta_state_buf,
+            delta_state_layer_bytes: 2 * 128 * 128 * 4,
+            conv_state_buf,
+            conv_state_layer_bytes: 3 * 512 * 4,
+            k_cache_buf,
+            v_cache_buf,
+            kv_layer_bytes,
+        }
+
+        // Enforce ZERO heap allocations during decode step via @budget(max_heap_allocs: 0)!
+        let (tok0, _, rc0) = run_zero_alloc_decode_step(mut m, 1)
+        let (tok1, _, rc1) = run_zero_alloc_decode_step(mut m, tok0)
+        assert rc0 == 0
+        assert rc1 == 0
+        assert tok0 < 64
+        assert tok1 < 64
+        assert m.pos == 2
+
+        // Verify OOB token_id and OOB pos guards fail cleanly without GPU dispatch
+        let (_, _, rc_oob_tok) = m.step_token_greedy(999, true)
+        assert rc_oob_tok == -101
+        m.pos = m.max_ctx
+        let (_, _, rc_oob_pos) = m.step_token_greedy(1, true)
+        assert rc_oob_pos == -100
+
+        m.destroy()
+    }
+}

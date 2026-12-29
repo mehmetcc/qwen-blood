@@ -1,0 +1,101 @@
+namespace qwen_blood.sampler
+
+@derive(Copy)
+pub struct SamplerConfig {
+    pub temperature: f32
+    pub top_k: u32
+    pub top_p: f32
+    pub seed: u64
+}
+
+pub struct SamplerState {
+    pub cfg: SamplerConfig
+    pub rng_state: u64
+    pub probs: Vec<f32>
+}
+
+pub fn SamplerConfig.greedy() -> SamplerConfig {
+    SamplerConfig {
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        seed: 42,
+    }
+}
+
+pub fn SamplerState.new(cfg: SamplerConfig, vocab_size: u64) -> SamplerState {
+    let probs: Vec<f32> = Vec.with_capacity(vocab_size)
+    if cfg.temperature > 0.0 {
+        for _ in 0u64..vocab_size {
+            probs.push(0.0)
+        }
+    }
+    let init_seed = if cfg.seed == 0 { 0x9E3779B97F4A7C15u64 } else { cfg.seed }
+    SamplerState {
+        cfg,
+        rng_state: init_seed,
+        probs,
+    }
+}
+
+@overflow(wrap)
+priv fn next_u64(mut state: u64) -> (u64, u64) {
+    let x = state
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    let next = x
+    let out = x * 0x2545F4914F6CDD1Du64
+    (next, out)
+}
+
+priv fn sample_argmax(logits: [f32]) -> u32 {
+    let best_i: u32 = 0
+    let best_v: f32 = std.f32.NEG_INFINITY
+    for i in 0u64..logits.len() {
+        let v = logits[i]
+        if v > best_v {
+            best_v = v
+            best_i = i.to_u32()
+        }
+    }
+    best_i
+}
+
+/// Zero-allocation sampling from a pre-allocated `SamplerState`.
+pub fn SamplerState.sample(mut st: SamplerState, logits: [f32]) -> u32 {
+    if st.cfg.temperature <= 0.0 || logits.len() <= 1 {
+        return sample_argmax(logits)
+    }
+
+    let n = logits.len()
+    let max_v: f32 = std.f32.NEG_INFINITY
+    for i in 0u64..n {
+        if logits[i] > max_v { max_v = logits[i] }
+    }
+
+    let inv_t = 1.0 / st.cfg.temperature
+    let sum_p: f32 = 0.0
+    for i in 0u64..n {
+        let p = std.f32.exp((logits[i] - max_v) * inv_t)
+        st.probs[i] = p
+        sum_p += p
+    }
+    if sum_p <= 0.0 || std.f32.is_nan(sum_p) {
+        return sample_argmax(logits)
+    }
+
+    let (next_s, r_bits) = next_u64(mut st.rng_state)
+    st.rng_state = next_s
+    let u = ((r_bits >> 40).to_f32()) / 16_777_216.0
+    let target = u * sum_p
+
+    let cdf: f32 = 0.0
+    for i in 0u64..n {
+        cdf += st.probs[i]
+        if cdf >= target {
+            return i.to_u32()
+        }
+    }
+    (n - 1).to_u32()
+}

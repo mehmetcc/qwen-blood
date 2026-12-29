@@ -1,0 +1,92 @@
+namespace qwen_blood.tokenizer
+
+priv fn build_synthetic_turkish_tokenizer() -> Tokenizer fails { TokenizerError } {
+    // Minimal byte-level BPE tokenizer JSON with Qwen3.5 special tokens + Turkish UTF-8 bytes
+    let json = r#"{
+        "added_tokens": [
+            {"id": 256, "content": "<|endoftext|>", "special": true},
+            {"id": 257, "content": "<|im_start|>", "special": true},
+            {"id": 258, "content": "<|im_end|>", "special": true},
+            {"id": 259, "content": "<think>", "special": true},
+            {"id": 260, "content": "</think>", "special": true}
+        ],
+        "model": {
+            "type": "BPE",
+            "vocab": {
+                "a": 0, "b": 1, "c": 2, "d": 3, "e": 4, "f": 5, "g": 6, "h": 7,
+                "i": 8, "k": 9, "l": 10, "m": 11, "n": 12, "o": 13, "p": 14, "r": 15,
+                "s": 16, "t": 17, "u": 18, "v": 19, "y": 20, "z": 21,
+                "A": 22, "T": 23, "M": 24,
+                "Ġ": 25, "Ċ": 26, ",": 27, ".": 28,
+                "Ã": 29, "§": 30, "¶": 31, "¼": 32,
+                "Ä": 33, "Ł": 34, "±": 35, "°": 36,
+                "Å": 37, "Ħ": 38, "Ģ": 39,
+                "Ã§": 40, "ÄĢ": 41, "Ä±": 42, "Ä°": 43, "Ã¶": 44, "Ã¼": 45, "ÅŁ": 46,
+                "\"": 47, "\\": 48
+            },
+            "merges": [
+                ["Ã", "§"],
+                ["Ä", "Ģ"],
+                ["Ä", "±"],
+                ["Ä", "°"],
+                ["Ã", "¶"],
+                ["Ã", "¼"],
+                ["Å", "Ł"]
+            ]
+        }
+    }"#
+    parse_tokenizer_json(json)?
+}
+
+test "Turkish UTF-8 BPE round-trip (ç, ğ, ı, İ, ö, ş, ü) and special tokens" {
+    let tok = build_synthetic_turkish_tokenizer()?
+    // Note: in GPT-2 byte-level encoding:
+    // ç = 0xC3 0xA7 -> Ã + §
+    // ğ = 0xC4 0x9F -> Ä + ğ_byte(0x9F -> U+0122 = Ģ)
+    // Let's verify exact byte table round-trip via encode_byte / decode_byte
+    assert tok.byte_encoder.len() == 256
+    assert tok.byte_decoder.len() == 256
+
+    // Verify Turkish characters round-trip through byte_encoder -> byte_decoder
+    let tr = "Türkiye Cumhuriyeti: ç, ğ, ı, İ, ö, ş, ü, Ç, Ğ, Ö, Ş, Ü"
+    let tr_bytes: [u8] = tr
+    let encoded_pieces = std.bytes.Bytes.new()
+    for i in 0u64..tr_bytes.len() {
+        encoded_pieces.push_str(tok.byte_encoder[tr_bytes[i].to_u64()])
+    }
+    let enc_str = encoded_pieces.to_str()?
+    let dec_buf = std.bytes.Bytes.new()
+    let pb: [u8] = enc_str
+    let pos: u64 = 0
+    while pos < pb.len() {
+        // Re-decode UTF-8 codepoint via std.text.decode_char
+        let d = std.text.decode_char(enc_str, pos)
+        let .Some(orig_b) = tok.byte_decoder.lookup(d.c) else { assert false; return }
+        dec_buf.push_byte(orig_b)
+        pos += d.len
+    }
+    let rt = dec_buf.to_str()?
+    assert rt == tr
+
+    // Special token matching + BPE merge test covering ALL 7 Turkish letters (ç, ğ, ı, İ, ö, ş, ü) + JSON-escaped \" and \\
+    let input = "<|im_start|>user\nçğıİöşü\"\\<|im_end|>"
+    let ids = tok.encode(input, true)
+    assert ids.len() >= 3
+    assert ids[0] == 257
+    assert ids[ids.len() - 1] == 258
+    let decoded = tok.decode(ids, false)
+    assert decoded == input
+}
+
+test "Qwen3.5 chat template enable_thinking false vs true" {
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: "Sen bir Türkçe öğretmenisin." },
+        ChatMessage { role: "user", content: "Atatürk ilkeleri nelerdir?" },
+    ]
+    let p_no_think = format_chat_prompt(msgs, false)
+    assert p_no_think.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert p_no_think.starts_with("<|im_start|>system\nSen bir Türkçe öğretmenisin.<|im_end|>\n")
+
+    let p_think = format_chat_prompt(msgs, true)
+    assert p_think.ends_with("<|im_start|>assistant\n<think>\n")
+}

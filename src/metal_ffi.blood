@@ -1,0 +1,183 @@
+namespace qwen_blood.metal_ffi
+
+pub struct MetalError {
+    pub message: str
+}
+
+priv fn metal_err(msg: str) -> MetalError {
+    MetalError { message: msg.clone() }
+}
+
+pub extern service MetalC {
+    fn init(shader_path: std.ffi.CStr) -> i32 = "qb_metal_init"
+    fn shutdown() = "qb_metal_shutdown"
+
+    fn recommended_max_bytes() -> u64 = "qb_metal_recommended_max_bytes"
+    fn total_ram() -> u64 = "qb_sys_total_ram"
+    fn phys_footprint() -> u64 = "qb_sys_phys_footprint"
+    fn swap_used_bytes() -> u64 = "qb_sys_swap_used_bytes"
+
+    fn mmap_shard(path: std.ffi.CStr) -> u32 = "qb_metal_mmap_shard"
+    fn alloc_buf(nbytes: u64) -> u32 = "qb_metal_alloc_buf"
+    fn zero_buf(handle: u32, offset: u64, nbytes: u64) = "qb_metal_zero_buf"
+    fn release_buf(handle: u32) = "qb_metal_release_buf"
+    fn write_buf_f32(handle: u32, offset: u64, @ptr src: [f32], nbytes: u64) -> i32 = "qb_metal_write_buf"
+    fn read_buf_f32(handle: u32, offset: u64, @ptr mut dst: [f32], nbytes: u64) -> i32 = "qb_metal_read_buf"
+    fn write_buf_u8(handle: u32, offset: u64, @ptr src: [u8], nbytes: u64) -> i32 = "qb_metal_write_buf"
+    fn read_buf_u32(handle: u32, offset: u64, @ptr mut dst: [u32], nbytes: u64) -> i32 = "qb_metal_read_buf"
+
+    fn begin_graph() -> i32 = "qb_metal_begin_graph"
+    fn end_graph_sync() -> u64 = "qb_metal_end_graph_sync"
+
+    fn op_embed_q4(
+        w_buf: u32, w_off: u64,
+        s_buf: u32, s_off: u64,
+        b_buf: u32, b_off: u64,
+        out_buf: u32, out_off: u64,
+        token_id: u32, hidden_size: u32, group_size: u32, scale_dtype: u32,
+    ) -> i32 = "qb_op_embed_q4"
+
+    fn op_rmsnorm(
+        x_buf: u32, x_off: u64,
+        w_buf: u32, w_off: u64,
+        out_buf: u32, out_off: u64,
+        dim: u32, eps: f32, w_dtype: u32, add_one: u32,
+    ) -> i32 = "qb_op_rmsnorm"
+
+    fn op_gemv_q4(
+        w_buf: u32, w_off: u64,
+        s_buf: u32, s_off: u64,
+        b_buf: u32, b_off: u64,
+        x_buf: u32, x_off: u64,
+        out_buf: u32, out_off: u64,
+        out_features: u32, in_features: u32,
+        group_size: u32, scale_dtype: u32, add_residual: u32,
+    ) -> i32 = "qb_op_gemv_q4"
+
+    fn op_swiglu(
+        gate_buf: u32, gate_off: u64,
+        up_buf: u32, up_off: u64,
+        out_buf: u32, out_off: u64,
+        n: u32,
+    ) -> i32 = "qb_op_swiglu"
+
+    fn op_deltanet_conv(
+        qkv_buf: u32, qkv_off: u64,
+        state_buf: u32, state_off: u64,
+        w_buf: u32, w_off: u64,
+        out_buf: u32, out_off: u64,
+        conv_dim: u32, kernel_size: u32, w_dtype: u32,
+    ) -> i32 = "qb_op_deltanet_conv"
+
+    fn op_deltanet_step(
+        conv_out_buf: u32, conv_out_off: u64,
+        z_buf: u32, z_off: u64,
+        a_buf: u32, a_off: u64,
+        b_buf: u32, b_off: u64,
+        alog_buf: u32, alog_off: u64,
+        dt_buf: u32, dt_off: u64,
+        norm_w_buf: u32, norm_w_off: u64,
+        state_buf: u32, state_off: u64,
+        out_buf: u32, out_off: u64,
+        num_k_heads: u32, num_v_heads: u32,
+        head_k_dim: u32, head_v_dim: u32,
+        eps: f32, alog_dtype: u32, dt_dtype: u32, norm_dtype: u32,
+    ) -> i32 = "qb_op_deltanet_step"
+
+    fn op_attn_prep(
+        q_proj_buf: u32, q_proj_off: u64,
+        k_proj_buf: u32, k_proj_off: u64,
+        v_proj_buf: u32, v_proj_off: u64,
+        q_norm_buf: u32, q_norm_off: u64,
+        k_norm_buf: u32, k_norm_off: u64,
+        q_out_buf: u32, q_out_off: u64,
+        gate_out_buf: u32, gate_out_off: u64,
+        k_cache_buf: u32, k_cache_off: u64,
+        v_cache_buf: u32, v_cache_off: u64,
+        num_q_heads: u32, num_kv_heads: u32,
+        head_dim: u32, rotary_dim: u32,
+        pos: u32, max_ctx: u32,
+        rope_theta: f32, eps: f32, norm_dtype: u32, add_one: u32,
+    ) -> i32 = "qb_op_attn_prep"
+
+    fn op_gqa_decode(
+        q_buf: u32, q_off: u64,
+        gate_buf: u32, gate_off: u64,
+        k_cache_buf: u32, k_cache_off: u64,
+        v_cache_buf: u32, v_cache_off: u64,
+        out_buf: u32, out_off: u64,
+        num_q_heads: u32, num_kv_heads: u32,
+        head_dim: u32, seq_len: u32, max_ctx: u32, scale: f32,
+    ) -> i32 = "qb_op_gqa_decode"
+
+    fn op_argmax(
+        logits_buf: u32, logits_off: u64,
+        out_idx_buf: u32, out_idx_off: u64,
+        vocab_size: u32,
+    ) -> i32 = "qb_op_argmax"
+}
+
+pub fn init_metal(shader_path: str) needs { MetalC } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(shader_path) catch {
+            std.Malformed { .. } => fail metal_err("shader_path contains interior NUL")
+        }
+        let rc = MetalC.init(cs)
+        if rc != 0 {
+            fail metal_err("qb_metal_init failed with code $rc for $shader_path")
+        }
+    }
+}
+
+pub fn mmap_shard(path: str) -> u32 needs { MetalC } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail metal_err("shard path contains interior NUL")
+        }
+        let h = MetalC.mmap_shard(cs)
+        if h == 0 {
+            fail metal_err("qb_metal_mmap_shard failed for $path")
+        }
+        h
+    }
+}
+
+pub fn alloc_buf(nbytes: u64) -> u32 needs { MetalC } fails { MetalError } {
+    let h = MetalC.alloc_buf(nbytes)
+    if h == 0 {
+        fail metal_err("qb_metal_alloc_buf failed for $nbytes bytes")
+    }
+    h
+}
+
+priv fn write_f32(handle: u32, offset: u64, data: [f32]) needs { MetalC } fails { MetalError } {
+    let nbytes = data.len() * 4
+    let rc = MetalC.write_buf_f32(handle, offset, data, nbytes)
+    if rc != 0 {
+        fail metal_err("write_f32 failed ($rc)")
+    }
+}
+
+pub fn read_f32(handle: u32, offset: u64, mut dst: [f32]) needs { MetalC } fails { MetalError } {
+    let nbytes = dst.len() * 4
+    let rc = MetalC.read_buf_f32(handle, offset, mut dst, nbytes)
+    if rc != 0 {
+        fail metal_err("read_f32 failed ($rc)")
+    }
+}
+
+priv fn write_u8(handle: u32, offset: u64, data: [u8]) needs { MetalC } fails { MetalError } {
+    let rc = MetalC.write_buf_u8(handle, offset, data, data.len())
+    if rc != 0 {
+        fail metal_err("write_u8 failed ($rc)")
+    }
+}
+
+priv fn read_u32_one(handle: u32, offset: u64) -> u32 needs { MetalC } fails { MetalError } {
+    let out: [u32; 1] = [0]
+    let rc = MetalC.read_buf_u32(handle, offset, mut out, 4)
+    if rc != 0 {
+        fail metal_err("read_u32_one failed ($rc)")
+    }
+    out[0]
+}

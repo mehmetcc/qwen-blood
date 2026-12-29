@@ -1,0 +1,24 @@
+namespace qwen_blood.sampler
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_sample(mut st: SamplerState, logits: [f32]) -> u32 {
+    st.sample(logits)
+}
+
+test "greedy sampler is deterministic and zero-alloc" {
+    let logits: [f32; 5] = [-1.0, 2.5, 4.25, 0.0, 4.25]
+    let st = SamplerState.new(SamplerConfig.greedy(), 5)
+    let id = run_zero_alloc_sample(mut st, logits)
+    assert id == 2
+}
+
+test "temperature sampler is deterministic for fixed seed and zero-alloc" {
+    let logits: [f32; 4] = [0.1, 0.2, 5.0, 0.3]
+    let cfg = SamplerConfig { temperature: 0.7, top_k: 0, top_p: 1.0, seed: 12345 }
+    let st1 = SamplerState.new(cfg, 4)
+    let st2 = SamplerState.new(cfg, 4)
+    let a = run_zero_alloc_sample(mut st1, logits)
+    let b = run_zero_alloc_sample(mut st2, logits)
+    assert a == b
+    assert a < 4
+}

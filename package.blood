@@ -1,0 +1,42 @@
+Package {
+    name: "qwen_blood"
+    version: "0.1.0"
+    entry: "qwen_blood.main"
+    ffi: Ffi {
+        symbols: [
+            "qb_metal_init",
+            "qb_metal_shutdown",
+            "qb_metal_recommended_max_bytes",
+            "qb_sys_total_ram",
+            "qb_sys_phys_footprint",
+            "qb_sys_swap_used_bytes",
+            "qb_metal_mmap_shard",
+            "qb_metal_alloc_buf",
+            "qb_metal_zero_buf",
+            "qb_metal_release_buf",
+            "qb_metal_write_buf",
+            "qb_metal_read_buf",
+            "qb_metal_begin_graph",
+            "qb_metal_end_graph_sync",
+            "qb_op_embed_q4",
+            "qb_op_rmsnorm",
+            "qb_op_gemv_q4",
+            "qb_op_swiglu",
+            "qb_op_deltanet_conv",
+            "qb_op_deltanet_step",
+            "qb_op_attn_prep",
+            "qb_op_gqa_decode",
+            "qb_op_argmax",
+            "qb_http_listen",
+            "qb_http_accept",
+            "qb_http_read_req",
+            "qb_http_write_all",
+            "qb_http_close",
+        ]
+        macos: Link {
+            c_sources: ["csrc/metal_bridge.m", "csrc/http_posix.c"]
+            c_flags: ["-fobjc-arc", "-O3"]
+            frameworks: ["Metal", "Foundation"]
+        }
+    }
+}

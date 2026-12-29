@@ -1,0 +1,598 @@
+namespace qwen_blood.tokenizer
+
+pub struct TokenizerError {
+    pub message: str
+}
+
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+}
+
+pub struct SpecialToken {
+    pub content: str
+    pub id: u32
+}
+
+pub struct Tokenizer {
+    pub vocab: Map<str, u32>
+    pub id_to_piece: Vec<str>
+    pub merges: Map<str, u32>
+    pub specials: Vec<SpecialToken>
+    pub special_map: Map<str, u32>
+    pub special_id_set: Set<u32>
+    pub byte_encoder: Vec<str>
+    pub byte_decoder: Map<u32, u8>
+    pub eos_id: u32
+    pub im_end_id: u32
+    pub im_start_id: u32
+}
+
+priv fn tok_err(msg: str) -> TokenizerError {
+    TokenizerError { message: msg.clone() }
+}
+
+priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn cp_to_str(cp: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    push_utf8_cp(mut b, cp)
+    b.to_str() ?? ""
+}
+
+priv fn is_direct_gpt2_byte(b: u32) -> bool {
+    (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+}
+
+priv fn build_byte_tables() -> (Vec<str>, Map<u32, u8>) {
+    let enc: Vec<str> = Vec.with_capacity(256)
+    let dec: Map<u32, u8> = Map.new()
+    let extra: u32 = 0
+    for i in 0u32..256u32 {
+        let cp: u32 = if is_direct_gpt2_byte(i) {
+            i
+        } else {
+            let v = 256 + extra
+            extra += 1
+            v
+        }
+        enc.push(cp_to_str(cp))
+        dec.insert(cp, i.to_u8())
+    }
+    (enc, dec)
+}
+
+priv fn pair_key(a: str, b: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(a.len() + b.len() + 1)
+    buf.push_str(a)
+    buf.push_byte(0)
+    buf.push_str(b)
+    buf.to_str() ?? ""
+}
+
+/// Parses a HuggingFace `tokenizer.json` byte slice into a native BPE `Tokenizer`.
+pub fn parse_tokenizer_json(bytes: [u8]) -> Tokenizer fails { TokenizerError } {
+    let root = std.json.Cursor.new(bytes)
+    let (byte_encoder, byte_decoder) = build_byte_tables()
+
+    let vocab: Map<str, u32> = Map.new()
+    let max_id: u32 = 0
+
+    let model_c = root.field("model") catch {
+        std.json.Bad { .. } => fail tok_err("missing model object in tokenizer.json")
+    }
+    let vocab_c = model_c.field("vocab") catch {
+        std.json.Bad { .. } => fail tok_err("missing model.vocab in tokenizer.json")
+    }
+    let vc = vocab_c
+    while (vc.next_field() catch {
+        std.json.Bad { .. } => fail tok_err("malformed model.vocab entry")
+    }) is .Some(field) {
+        let piece = field.key_str() catch {
+            std.json.Bad { .. } => fail tok_err("invalid JSON escape in vocab key")
+        }
+        let id_u64 = field.value.as_u64() catch {
+            std.json.Bad { .. } => fail tok_err("vocab id must be u64")
+        }
+        let id = id_u64.to_u32()
+        if id > max_id { max_id = id }
+        vocab.insert(move piece, id)
+    }
+
+    // Parse added_tokens (special tokens)
+    let specials: Vec<SpecialToken> = []
+    let special_map: Map<str, u32> = Map.new()
+    let special_id_set: Set<u32> = Set.new()
+
+    let added_opt = root.opt_field("added_tokens") catch {
+        std.json.Bad { .. } => fail tok_err("invalid added_tokens in tokenizer.json")
+    }
+    if added_opt is .Some(arr) {
+        let ac = arr
+        while (ac.next_elem() catch {
+            std.json.Bad { .. } => fail tok_err("invalid entry in added_tokens")
+        }) is .Some(item) {
+            let id_c = item.field("id") catch {
+                std.json.Bad { .. } => fail tok_err("added_token missing id")
+            }
+            let id = (id_c.as_u64() catch {
+                std.json.Bad { .. } => fail tok_err("added_token id must be u64")
+            }).to_u32()
+            let content_c = item.field("content") catch {
+                std.json.Bad { .. } => fail tok_err("added_token missing content")
+            }
+            let content = content_c.as_str() catch {
+                std.json.Bad { .. } => fail tok_err("added_token content must be string")
+            }
+            let is_special = item.bool_or("special", true) catch {
+                std.json.Bad { .. } => true
+            }
+            if id > max_id { max_id = id }
+            if !vocab.contains(content) {
+                vocab.insert(content.clone(), id)
+            }
+            if is_special || content.starts_with("<|") || content == "<think>" || content == "</think>" {
+                special_map.insert(content.clone(), id)
+                let _ = special_id_set.insert(id)
+                specials.push(SpecialToken { content: move content, id })
+            }
+        }
+    }
+
+    // Sort specials longest-first so `<|im_start|>` matches before shorter prefixes
+    specials.sort_by { a, b => b.content.len().cmp(a.content.len()) }
+
+    // Build dense id_to_piece table
+    let table_len = max_id.to_u64() + 1
+    let id_to_piece: Vec<str> = Vec.with_capacity(table_len)
+    for _ in 0u64..table_len {
+        id_to_piece.push("")
+    }
+    vocab.for_each { k, v =>
+        let idx = v.to_u64()
+        if idx < id_to_piece.len() {
+            id_to_piece[idx] = k.clone()
+        }
+    }
+
+    // Parse merges (supports both `"a b"` string and `["a", "b"]` 2-element array)
+    let merges: Map<str, u32> = Map.new()
+    let merges_opt = model_c.opt_field("merges") catch {
+        std.json.Bad { .. } => fail tok_err("invalid model.merges")
+    }
+    if merges_opt is .Some(m_arr) {
+        let mc = m_arr
+        let rank: u32 = 0
+        while (mc.next_elem() catch {
+            std.json.Bad { .. } => fail tok_err("invalid merge entry")
+        }) is .Some(elem) {
+            let k = elem.kind() catch {
+                std.json.Bad { .. } => fail tok_err("bad merge element kind")
+            }
+            if k is std.json.Kind.Str {
+                let s = elem.as_str() catch {
+                    std.json.Bad { .. } => fail tok_err("invalid merge string")
+                }
+                let sp = s.find(" ") catch {
+                    NotFound { .. } => fail tok_err("merge string missing space: $s")
+                }
+                let sb: [u8] = s
+                let kb = std.bytes.Bytes.with_capacity(sb.len())
+                kb.push_bytes(sb[0..sp])
+                kb.push_byte(0)
+                kb.push_bytes(sb[(sp + 1)..])
+                let key = kb.to_str() ?? ""
+                merges.insert(move key, rank)
+            } else if k is std.json.Kind.Array {
+                let ec = elem
+                let .Some(c0) = (ec.next_elem() catch {
+                    std.json.Bad { .. } => fail tok_err("bad merge[0]")
+                }) else { fail tok_err("empty merge array") }
+                let left = c0.as_str() catch {
+                    std.json.Bad { .. } => fail tok_err("merge[0] not str")
+                }
+                let .Some(c1) = (ec.next_elem() catch {
+                    std.json.Bad { .. } => fail tok_err("bad merge[1]")
+                }) else { fail tok_err("short merge array") }
+                let right = c1.as_str() catch {
+                    std.json.Bad { .. } => fail tok_err("merge[1] not str")
+                }
+                let key = pair_key(left, right)
+                merges.insert(move key, rank)
+            }
+            rank += 1
+        }
+    }
+
+    let im_end_id = special_map.get("<|im_end|>") catch { NotFound { .. } => 248_046 }
+    let im_start_id = special_map.get("<|im_start|>") catch { NotFound { .. } => 248_045 }
+    let eos_id = special_map.get("<|endoftext|>") catch { NotFound { .. } => im_end_id }
+
+    Tokenizer {
+        vocab,
+        id_to_piece,
+        merges,
+        specials,
+        special_map,
+        special_id_set,
+        byte_encoder,
+        byte_decoder,
+        eos_id,
+        im_end_id,
+        im_start_id,
+    }
+}
+
+pub fn load_tokenizer(model_dir: str) -> Tokenizer needs { std.sys.Fs } fails { TokenizerError } {
+    let path = std.path.join(model_dir, "tokenizer.json")
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail tok_err("failed to read $path")
+    }
+    parse_tokenizer_json(raw)?
+}
+
+// --- Unicode character classes for Qwen3.5 pre-tokenization ---
+
+priv fn is_unicode_letter(cp: u32) -> bool {
+    // ASCII letters
+    if (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') { return true }
+    // Latin-1 Supplement letters (includes Ç, Ö, Ü, ç, ö, ü)
+    if (cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00F6) || (cp >= 0x00F8 && cp <= 0x00FF) { return true }
+    // Latin Extended-A & B (includes Ğ 0x011E, ğ 0x011F, İ 0x0130, ı 0x0131, Ş 0x015E, ş 0x015F)
+    if cp >= 0x0100 && cp <= 0x024F { return true }
+    // Greek, Cyrillic, Armenian, Hebrew, Arabic
+    if (cp >= 0x0370 && cp <= 0x052F) || (cp >= 0x0531 && cp <= 0x06FF) { return true }
+    // CJK Unified Ideographs, Hiragana, Katakana, Hangul
+    if (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF) { return true }
+    false
+}
+
+priv fn is_unicode_mark(cp: u32) -> bool {
+    // Combining Diacritical Marks (e.g. U+0307 dot above for decomposed Turkish İ)
+    (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x20D0 && cp <= 0x20FF)
+}
+
+priv fn is_unicode_number(cp: u32) -> bool {
+    cp >= '0' && cp <= '9'
+}
+
+priv fn is_ascii_ws(cp: u32) -> bool {
+    cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C
+}
+
+priv fn to_ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn match_contraction(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    if pos + 2 > n || bytes[pos] != '\'' { return 0 }
+    let c1 = to_ascii_lower(bytes[pos + 1])
+    if pos + 3 <= n {
+        let c2 = to_ascii_lower(bytes[pos + 2])
+        if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
+            return 3
+        }
+    }
+    if c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' {
+        return 2
+    }
+    0
+}
+
+priv fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) {
+    let b0 = bytes[pos].to_u32()
+    if b0 < 0x80 {
+        return (b0, 1)
+    }
+    if (b0 & 0xE0) == 0xC0 && pos + 1 < bytes.len() {
+        let b1 = bytes[pos + 1].to_u32()
+        return (((b0 & 0x1F) << 6) | (b1 & 0x3F), 2)
+    }
+    if (b0 & 0xF0) == 0xE0 && pos + 2 < bytes.len() {
+        let b1 = bytes[pos + 1].to_u32()
+        let b2 = bytes[pos + 2].to_u32()
+        return (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), 3)
+    }
+    if (b0 & 0xF8) == 0xF0 && pos + 3 < bytes.len() {
+        let b1 = bytes[pos + 1].to_u32()
+        let b2 = bytes[pos + 2].to_u32()
+        let b3 = bytes[pos + 3].to_u32()
+        return (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), 4)
+    }
+    (b0, 1)
+}
+
+/// Splits plain text into Qwen3.5 pre-token spans `(start, end)` in byte offsets.
+priv fn pretokenize_spans(bytes: [u8]) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let n = bytes.len()
+    let pos: u64 = 0
+    while pos < n {
+        // 1. Contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        let clen = match_contraction(bytes, pos)
+        if clen > 0 {
+            spans.push((pos, pos + clen))
+            pos += clen
+            continue
+        }
+        let (cp, step) = decode_utf8_at(bytes, pos)
+
+        // 2. Single digit: \p{N}
+        if is_unicode_number(cp) {
+            spans.push((pos, pos + step))
+            pos += step
+            continue
+        }
+
+        // 3. Word with optional leading non-newline/letter/number: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if is_unicode_letter(cp) || is_unicode_mark(cp) {
+            let end = pos + step
+            while end < n {
+                let (c2, s2) = decode_utf8_at(bytes, end)
+                if is_unicode_letter(c2) || is_unicode_mark(c2) {
+                    end += s2
+                } else {
+                    break
+                }
+            }
+            spans.push((pos, end))
+            pos = end
+            continue
+        }
+        if cp != '\r' && cp != '\n' && pos + step < n {
+            let (next_cp, next_step) = decode_utf8_at(bytes, pos + step)
+            if is_unicode_letter(next_cp) || is_unicode_mark(next_cp) {
+                let end = pos + step + next_step
+                while end < n {
+                    let (c2, s2) = decode_utf8_at(bytes, end)
+                    if is_unicode_letter(c2) || is_unicode_mark(c2) {
+                        end += s2
+                    } else {
+                        break
+                    }
+                }
+                spans.push((pos, end))
+                pos = end
+                continue
+            }
+        }
+
+        // 4. Optional space + punctuation/symbols + trailing [\r\n]*
+        if !is_ascii_ws(cp) || (cp == ' ' && pos + 1 < n && !is_ascii_ws(decode_utf8_at(bytes, pos + 1).0) && !is_unicode_letter(decode_utf8_at(bytes, pos + 1).0) && !is_unicode_mark(decode_utf8_at(bytes, pos + 1).0) && !is_unicode_number(decode_utf8_at(bytes, pos + 1).0)) {
+            let end = if cp == ' ' { pos + 1 } else { pos }
+            while end < n {
+                let (c2, s2) = decode_utf8_at(bytes, end)
+                if !is_ascii_ws(c2) && !is_unicode_letter(c2) && !is_unicode_mark(c2) && !is_unicode_number(c2) {
+                    end += s2
+                } else {
+                    break
+                }
+            }
+            while end < n && (bytes[end] == '\r' || bytes[end] == '\n') {
+                end += 1
+            }
+            if end > pos {
+                spans.push((pos, end))
+                pos = end
+                continue
+            }
+        }
+
+        // 5. Whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if is_ascii_ws(cp) {
+            let end = pos
+            let last_nl: u64 = 0
+            let saw_nl = false
+            while end < n {
+                let b = bytes[end]
+                if b == '\r' || b == '\n' {
+                    end += 1
+                    last_nl = end
+                    saw_nl = true
+                } else if is_ascii_ws(b.to_u32()) {
+                    if saw_nl { break }
+                    end += 1
+                } else {
+                    break
+                }
+            }
+            if saw_nl {
+                spans.push((pos, last_nl))
+                pos = last_nl
+            } else if end < n && end - pos > 1 {
+                // \s+(?!\S): leave the last space attached to the following word
+                spans.push((pos, end - 1))
+                pos = end - 1
+            } else {
+                spans.push((pos, end))
+                pos = end
+            }
+            continue
+        }
+
+        // Fallback single codepoint
+        spans.push((pos, pos + step))
+        pos += step
+    }
+    spans
+}
+
+priv fn bpe_encode_chunk(tok: Tokenizer, chunk: [u8], mut out_ids: Vec<u32>) {
+    if chunk.is_empty() { return }
+    let symbols: Vec<str> = Vec.with_capacity(chunk.len())
+    for i in 0u64..chunk.len() {
+        let b = chunk[i].to_u64()
+        symbols.push(tok.byte_encoder[b].clone())
+    }
+
+    // Standard greedy BPE merge loop
+    while symbols.len() > 1 {
+        let best_rank: u32 = 4_294_967_295
+        let best_idx: u64 = 0
+        let found = false
+        for i in 0u64..(symbols.len() - 1) {
+            let key = pair_key(symbols[i], symbols[i + 1])
+            if tok.merges.lookup(key) is .Some(r) {
+                if r < best_rank {
+                    best_rank = r
+                    best_idx = i
+                    found = true
+                }
+            }
+        }
+        if !found { break }
+
+        let merged = std.bytes.Bytes.with_capacity(symbols[best_idx].len() + symbols[best_idx + 1].len())
+        merged.push_str(symbols[best_idx])
+        merged.push_str(symbols[best_idx + 1])
+        let merged_str = merged.to_str() ?? ""
+
+        let next_syms: Vec<str> = Vec.with_capacity(symbols.len() - 1)
+        let i: u64 = 0
+        while i < symbols.len() {
+            if i == best_idx {
+                next_syms.push(merged_str.clone())
+                i += 2
+            } else {
+                next_syms.push(symbols[i].clone())
+                i += 1
+            }
+        }
+        symbols = move next_syms
+    }
+
+    for i in 0u64..symbols.len() {
+        if tok.vocab.lookup(symbols[i]) is .Some(id) {
+            out_ids.push(id)
+        }
+    }
+}
+
+priv fn match_special_at(tok: Tokenizer, text: [u8], pos: u64) -> Option<(u32, u64)> {
+    for i in 0u64..tok.specials.len() {
+        let sp = tok.specials[i].content
+        let slen = sp.len()
+        if slen == 0 || pos + slen > text.len() { continue }
+        let matched = for j in 0u64..slen {
+            if text[pos + j] != sp.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some((tok.specials[i].id, slen))
+        }
+    }
+    .None
+}
+
+/// Encodes UTF-8 text into Qwen3.5 token IDs (recognizing special tokens if `allow_special` is true).
+pub fn Tokenizer.encode(tok: Tokenizer, text: str, allow_special: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+
+    while pos < n {
+        if allow_special {
+            if match_special_at(tok, bytes, pos) is .Some((sp_id, sp_len)) {
+                if pos > seg_start {
+                    let seg = bytes[seg_start..pos]
+                    let spans = pretokenize_spans(seg)
+                    for si in 0u64..spans.len() {
+                        let (a, b) = spans[si]
+                        bpe_encode_chunk(tok, seg[a..b], mut out)
+                    }
+                }
+                out.push(sp_id)
+                pos += sp_len
+                seg_start = pos
+                continue
+            }
+        }
+        pos += 1
+    }
+
+    if seg_start < n {
+        let seg = bytes[seg_start..n]
+        let spans = pretokenize_spans(seg)
+        for si in 0u64..spans.len() {
+            let (a, b) = spans[si]
+            bpe_encode_chunk(tok, seg[a..b], mut out)
+        }
+    }
+    out
+}
+
+/// Decodes a single token ID into raw UTF-8 bytes, appending to `out`.
+pub fn Tokenizer.decode_token_bytes(tok: Tokenizer, id: u32, skip_special: bool, mut out: std.bytes.Bytes) {
+    if skip_special && tok.special_id_set.contains(id) {
+        return
+    }
+    let idx = id.to_u64()
+    if idx >= tok.id_to_piece.len() { return }
+    let piece = tok.id_to_piece[idx]
+    if tok.special_id_set.contains(id) {
+        out.push_str(piece)
+        return
+    }
+    // Map GPT-2 byte-level unicode codepoints back to raw bytes
+    let pb: [u8] = piece
+    let pos: u64 = 0
+    while pos < pb.len() {
+        let (cp, step) = decode_utf8_at(pb, pos)
+        if tok.byte_decoder.lookup(cp) is .Some(b) {
+            out.push_byte(b)
+        }
+        pos += step
+    }
+}
+
+/// Decodes a full sequence of token IDs into a UTF-8 string.
+pub fn Tokenizer.decode(tok: Tokenizer, ids: [u32], skip_special: bool) -> str {
+    let buf = std.bytes.Bytes.with_capacity(ids.len() * 4)
+    for i in 0u64..ids.len() {
+        tok.decode_token_bytes(ids[i], skip_special, mut buf)
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Formats a chat conversation using Qwen3.5's exact `chat_template.jinja` format.
+pub fn format_chat_prompt(messages: [ChatMessage], enable_thinking: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    for i in 0u64..messages.len() {
+        let role = messages[i].role
+        let content = messages[i].content.trim()
+        out.push_str("<|im_start|>")
+        out.push_str(role)
+        out.push_byte('\n')
+        out.push_str(content)
+        out.push_str("<|im_end|>\n")
+    }
+    out.push_str("<|im_start|>assistant\n")
+    if enable_thinking {
+        out.push_str("<think>\n")
+    } else {
+        out.push_str("<think>\n\n</think>\n\n")
+    }
+    out.to_str() ?? ""
+}

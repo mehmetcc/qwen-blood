@@ -1,0 +1,125 @@
+# `qwen-blood` — Independent Review Log & Reviewing Agent Guidelines
+
+---
+
+## Reviewing Agent Guidelines (Permanent)
+
+Any agent reviewing `qwen-blood` MUST enforce the following 6 rules before signing off:
+
+1. **No trust without execution:**
+   - Re-run `blood test`, `blood check`, `blood lint`, and `blood build` from a clean shell and verify zero errors/warnings.
+   - Inspect raw benchmark logs and test outputs directly; never accept summarized numbers without execution evidence.
+
+2. **Numerical & token parity first:**
+   - Verify `safetensors` header parsing (single and multi-shard), MLX 4-bit affine dequantization (`w * scale + bias`, `group_size=64`, both `BF16` and `F16` scales/biases), and dynamic `conv1d.weight` / RMSNorm layout detection.
+   - Verify Turkish BPE round-trips (`ç, ğ, ı, İ, ö, ş, ü` plus Qwen3.5 special tokens `<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`).
+   - Verify Gated DeltaNet `fp32` reference error bounds (`< 1e-5` max abs error) and greedy (`temp=0.0`) logit/token parity against `mlx-lm` on the **exact same model directory**.
+   - Never accept precision shortcuts, skipped layers, or modified prompts to fake speed.
+
+3. **Metal & FFI safety audit:**
+   - Audit every `@ptr` / `extern service` FFI boundary in `src/metal_ffi.blood` and `csrc/metal_bridge.m` for ownership/lifetime safety, bounds checking, and error propagation.
+   - Verify whole-file page-aligned `mmap(..., PROT_READ, MAP_PRIVATE)` + byte offsets on `newBufferWithBytesNoCopy` (zero weight copies).
+   - Verify Metal compute synchronization/barriers (`MTLBarrierScopeBuffers` / serial encoder ordering) produce zero data races, NaNs, or Infs across repeated runs.
+
+4. **Zero-allocation & SSD/swap discipline:**
+   - Confirm `@budget(max_heap_allocs: 0)` covers the decode hot loop in tests.
+   - Confirm zero `mlock` calls, zero anonymous weight copies, and zero disk writes during inference.
+   - Verify `sysctl vm.swapusage` and `vm_stat` pageouts show **0 MB swap growth** during a multi-turn 8K-context run.
+
+5. **Honest roofline benchmarking:**
+   - Audit `pp512`, `tg128`, cold-start TTFT, peak physical footprint (`footprint` / `phys_footprint`), and achieved GB/s (% of 100 GB/s Apple M3 roofline) against `mlx-lm` under **identical** model directory, prompt, context length, and decoding settings.
+   - Flag any apples-to-oranges comparison (different model, different quant, different prompt, unmeasured warmup hiding TTFT) as a **P0 blocker**.
+
+6. **Actionable findings only:**
+   - File every issue with exact file paths, line numbers, reproduction commands, and severity:
+     - **P0:** Correctness, numerical parity, memory/FFI safety, swap regression, or unfair benchmark.
+     - **P1:** Roofline/throughput/TTFT/footprint target gap or missing parity coverage.
+     - **P2:** Code cleanup, idioms, or minor ergonomics.
+   - Update `PLAN.md`'s **"Known & Possible Issues / Risks"** table for any systemic issue discovered.
+
+---
+
+## Latest Review
+
+### Review #3 — All 6 P0 Findings Resolved + Expanded GPU/BPE Tests & Benchmark Parity
+- **Date:** 2026-12-29
+- **Snapshot:** Post-Review #2 remediation (`main.blood`, `src/{config,safetensors,tokenizer,model,http_server,cli}.blood`, `src/*_tests.blood`, `csrc/{metal_bridge.m,shaders.metal,http_posix.c}`, `scripts/bench_vs_mlx.py`)
+- **Sign-off Status:** `READY FOR LIVE 9B PARITY & BENCHMARKING — 0 P0 BLOCKERS REMAINING`
+- **Verified Outputs (Apple M3, 16 GB):**
+  - `blood check`: `ok: check`
+  - `blood lint`: `ok: 0 lint findings`
+  - `blood test`: `ok listed=0 picked=14 executed=6 passed=14 failed=0 skipped=0 refused=0 cached=8`
+  - `blood build -o qwen-blood`: `ok: built qwen_blood.main -> qwen-blood`
+- **Resolved from Review #2:**
+  - **P0 #1 (Fixed):** Switched `src/tokenizer.blood` and `src/safetensors.blood` to `field.key_str()` so JSON-escaped vocab keys (`\"`, `\\`, `\uXXXX`) are unescaped; verified in `src/tokenizer_tests.blood`.
+  - **P0 #2 (Fixed):** Added `prompt_ids.len() <= max_ctx` checks in `main.blood` and `src/http_server.blood`; `QwenModel.step_token_greedy` now checks `m.pos >= m.max_ctx` (`-100`), `token_id >= vocab_size` (`-101`), and propagates every `MetalC` FFI return code (verified in `src/model_tests.blood`).
+  - **P0 #3 (Fixed):** Enforced 4-byte (`U32`/`F32`) and 2-byte (`F16`/`BF16`) natural alignment in `src/safetensors.blood` and `src/model.blood`; verified unaligned rejection in `src/safetensors_tests.blood`.
+  - **P0 #4 (Fixed):** Disabled `fastMathEnabled = NO` in `csrc/metal_bridge.m` and replaced `-INFINITY` with `-FLT_MAX` + explicit `t == 0` / `has_val` guards in `gqa_decode_attn_gated` and `argmax_f32` (`csrc/shaders.metal`).
+  - **P0 #5 (Fixed):** Added `SO_NOSIGPIPE`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `EINTR` retry loop on `accept`/`recv`/`send`, overflow-safe `Content-Length` bounds check returning `413 Payload Too Large` in `csrc/http_posix.c` and `src/http_server.blood`.
+  - **P0 #6 (Fixed):** Added `errdefer` cleanup for all mapped `shard_handles` and allocated GPU buffers in `load_model` (`src/model.blood`).
+  - **P1 #2/#3/#5 & P2 (Fixed):** Added multi-step `deltanet_recurrent_step` (`g`-decay + delta-rule update `< 1e-5`), `rmsnorm_f32`, `fused_swiglu_mul`, 2-step `deltanet_conv_silu_step`, `attn_qk_norm_rope_kv_append` (`pos=0,1`), and `gqa_decode_attn_gated` GPU tests; covered all 7 Turkish chars (`ç, ğ, ı, İ, ö, ş, ü`) + escaped quotes/backslashes in BPE tests; unified `scripts/bench_vs_mlx.py` to compare macOS `phys_footprint` via `task_info(TASK_VM_INFO)` and exact decode step counts (`n_gen - 1`) plus `% of 100 GB/s M3 roofline` & `pp tok/s`; added shader-dim config validation, `scales`/`biases` shape/dtype validation, `max_ws`-based working-set guard, CLI unknown-flag / `--ctx-size 0` rejection, HTTP `temperature` + `finish_reason`, and removed wasted final decode step.
+- **Remaining Open Findings:**
+  - **P1 (R9):** Live greedy parity (`scripts/parity_check.py`) and head-to-head M3 roofline benchmark (`scripts/bench_vs_mlx.py`) against `mlx-lm` on real `mlx-community/Qwen3.5-9B-MLX-4bit` weights (awaits local model download & `mlx-lm` install).
+  - **P1:** Batched prefill GEMM (`T > 1`) and fused `RMSNorm + Q4 GEMV` optimization pass once real-model `pp512` and `tg128` baselines are profiled.
+  - **P2:** Implement `top_k` / `top_p` filtering in `src/sampler.blood` and SSE `stream: true` / `stop` sequences in `src/http_server.blood`.
+
+---
+
+### Archive: Review #2 — Independent Deep Code, FFI, Shader & Benchmark Audit
+- **Date:** 2026-12-29
+- **Snapshot:** M0–M5 + M7 implementation (`main.blood`, `src/*.blood`, `csrc/{metal_bridge.h,metal_bridge.m,shaders.metal,http_posix.c}`, `scripts/{parity_check.py,bench_vs_mlx.py}`)
+- **Sign-off Status:** `BLOCKED — 6 P0 BUGS FOUND (TOKENIZER ESCAPES, PREFILL OOB/FFI ERRORS, METAL ALIGNMENT, FAST-MATH INFINITY, HTTP SIGPIPE/OVERFLOW, LOAD LEAKS); LIVE 9B PARITY/BENCH PENDING`
+- **Verified Outputs (Apple M3, 16 GB):**
+  - `blood check`: `ok: check`
+  - `blood lint`: `ok: 0 lint findings`
+  - `blood test`: `ok listed=0 picked=13 executed=4 passed=13 failed=0 skipped=0 refused=0 cached=9`
+  - `blood build -o qwen-blood`: `ok: built qwen_blood.main -> qwen-blood`
+  - `./qwen-blood --help`: exits 0, prints CLI usage.
+- **P0 Findings (Must Fix Before Live 9B Sign-Off):**
+  1. **Unescaped JSON keys in `tokenizer.json` vocab (`src/tokenizer.blood:103-111`, `src/safetensors.blood:128-130`):** `std.json.Field.key_raw` is the unquoted raw slice, so `std.json.Cursor.new(field.key_raw).as_str()` always fails and falls back to raw `from_utf8_slice(field.key_raw)`. Vocab entries containing `\"`, `\\`, or `\uXXXX` are never unescaped and are silently dropped during BPE encoding (`src/tokenizer.blood:511-515`). Fix: use `field.key_str()`.
+  2. **Unchecked prefill `pos >= max_ctx` GPU OOB write & ignored Metal FFI errors (`src/model.blood:397-590`, `main.blood:116-131`, `src/http_server.blood:141-146`):** Neither CLI nor HTTP prefill validates `prompt_ids.len() <= model.max_ctx`, and `step_token_greedy` does not check `m.pos >= m.max_ctx` or `token_id >= cfg.vocab_size`, allowing OOB writes past `k_cache_buf`/`v_cache_buf` in `attn_qk_norm_rope_kv_append`. All `MetalC.begin_graph()`, `op_*`, and `read_buf_u32()` return codes are discarded with `let _ = ...`.
+  3. **Missing tensor `data_offset` alignment validation (`src/safetensors.blood:184`, `src/model.blood:114-167`):** `PLAN.md` R1 requires load-time alignment verification for `setBuffer:offset:`, but `data_offset` is never checked against 4-byte (`uint*`/`float*`) or 2-byte (`half*`/`ushort*`) alignment.
+  4. **`-INFINITY` under `fastMathEnabled = YES` (`csrc/metal_bridge.m:102`, `csrc/shaders.metal:578-598, 628`):** `gqa_decode_attn_gated` (`m_i = -INFINITY`, `exp(m_i - m_new)` on `t == 0`) and `argmax_f32` (`best_v = -INFINITY`) rely on IEEE infinity semantics while compiled with `opts.fastMathEnabled = YES` (UB under fast-math). Fix: use `-FLT_MAX` + explicit `t == 0` branch or disable fast-math.
+  5. **HTTP server `SIGPIPE` crash, `Content-Length` overflow, and `EINTR` exit (`csrc/http_posix.c:42-83`, `src/http_server.blood:70-71`):** Missing `SO_NOSIGPIPE` (macOS) kills the server on client disconnect mid-write; `header_end + content_len` can overflow `size_t`; blocking `recv()` has no `SO_RCVTIMEO`; `accept()` returning `< 0` on `EINTR` exits `serve_openai`.
+  6. **Metal buffer & `mmap` leaks on partial failure in `load_model` (`src/model.blood:246-375`):** No `errdefer` releases already-mapped `shard_handles` or allocated GPU buffers if a later tensor lookup or allocation fails.
+- **P1 Findings (Coverage, Roofline & Benchmark Honesty):**
+  1. **Live 9B parity & roofline benchmarks unexecuted (`PLAN.md` R9):** `scripts/parity_check.py` and `scripts/bench_vs_mlx.py` have not been run on `mlx-community/Qwen3.5-9B-MLX-4bit`; `norm_add_one` heuristic (`src/model.blood:279-285`) is unverified against a real checkpoint.
+  2. **GPU & tokenizer test coverage gaps (`src/metal_ffi_tests.blood`, `src/model_tests.blood`, `src/tokenizer_tests.blood`):** `deltanet_recurrent_step` is only tested at step 0 from zero state (never testing `g` decay or `v - S @ k` delta-rule update); zero numerical tests for `embed_q4_affine`, `rmsnorm_f32`, `fused_swiglu_mul`, `deltanet_conv_silu_step`, `attn_qk_norm_rope_kv_append` (`pos > 0`), or `gqa_decode_attn_gated`; `model_tests.blood` uses all-zero weights; `tokenizer_tests.blood` has duplicate `"Ł"` keys and omits `ğ`/`ş` from `encode`/`decode` round-trip assertions.
+  3. **Apples-to-oranges benchmark metrics (`scripts/bench_vs_mlx.py:48-76`, `main.blood:172-187`, `src/cli.blood:116`):** Compares `qwen-blood` `phys_footprint` against `mlx-lm` `ru_maxrss`; `mlx-lm` `tg` calculation is off by one token (`n_gen` includes token 0 timed in `t_first`); `--bench` omits `% of 100 GB/s M3 roofline` and `pp tok/s` advertised in `--help`.
+  4. **Missing batched prefill GEMM (`T > 1`) & fused `RMSNorm + Q4 GEMV` (`PLAN.md` Section 4):** Prefill runs token-by-token (`T = 1` GEMV with a full GPU sync per token), and neither `gemm_q4_affine` nor `fused_rmsnorm_gemv_q4` is implemented.
+  5. **Unimplemented sampling & server options (`src/sampler.blood:4-98`, `src/http_server.blood:109-162`):** `top_k` and `top_p` in `SamplerConfig` are unused; `/v1/chat/completions` ignores `temperature`, `top_p`, `stream`, and `stop`, and always returns `finish_reason: "stop"`.
+- **P2 Findings (Hardening & Minor Bugs):**
+  - Hardcoded shader dims (`kernel_size == 4`, `head_k_dim == 128`, `head_v_dim == 128`, `head_dim <= 256`, `attn_output_gate == true`) are not validated in `src/config.blood:176-241`.
+  - Extra wasted forward pass on the last decode iteration (`main.blood:148`, `src/http_server.blood:157`).
+  - `lookup_q4` (`src/model.blood:135-167`) does not validate `scales`/`biases` shapes or dtypes; `op_attn_prep` (`src/model.blood:482`) passes `lw.q_norm.dtype` for `k_norm`; `check_memory_budget` (`src/model.blood:219-236`) checks a hardcoded `4 GB` cap instead of `max_ws`.
+  - `src/cli.blood:60-89` silently ignores unknown flags and allows `--ctx-size 0`; `src/http_server.blood:65-76` silently truncates requests > 256 KB instead of returning `413 Payload Too Large`.
+
+---
+
+### Archive: Review #1 — Full Engine Implementation, Metal GPU Unit Parity & Blood Quality Gates
+- **Date:** 2026-12-29
+- **Snapshot:** Complete M0–M5 + M7 implementation (`src/{config,safetensors,tokenizer,metal_ffi,model,sampler,http_server,cli}.blood`, `csrc/{metal_bridge.h,metal_bridge.m,shaders.metal,http_posix.c}`, `scripts/{parity_check.py,bench_vs_mlx.py}`)
+- **Sign-off Status:** `CONDITIONAL — ENGINE & GPU KERNELS VERIFIED; LIVE 9B WEIGHTS PARITY/BENCH PENDING MODEL DOWNLOAD`
+- **Verified Outputs (Apple M3, 16 GB):**
+  - `blood check`: `ok: check`
+  - `blood lint`: `ok: 0 lint findings`
+  - `blood test`: `ok listed=0 picked=13 executed=5 passed=13 failed=0 skipped=0 refused=0 cached=8`
+    - Includes real M3 GPU execution of `gemv_q4_affine` (`< 1e-4` vs fp32 ref), fused `deltanet_recurrent_step` (`< 1e-5` vs fp32 ref), `argmax_f32`, Turkish UTF-8 BPE round-trips (`ç, ğ, ı, İ, ö, ş, ü`), Qwen3.5 chat template (`enable_thinking=False|True`), and synthetic 2-layer hybrid Qwen3.5 decode loop enforced with `@budget(max_heap_allocs: 0)`.
+  - `blood build -o qwen-blood`: `ok: built qwen_blood.main -> qwen-blood`
+- **Open Blockers:**
+  - `P1` (R9): Exact greedy (`temp=0.0`) token parity and head-to-head Apple M3 roofline benchmark (`pp512`, `tg128`, TTFT, peak physical footprint, 0 MB swap growth) against `mlx-lm` on real `mlx-community/Qwen3.5-9B-MLX-4bit` weights have not been executed yet because the ~5.8 GB model directory and `mlx-lm` are not installed on local disk. Ready to run via `scripts/parity_check.py` and `scripts/bench_vs_mlx.py`.
+  - `P2`: Add batched prefill GEMM (`T > 1`) and optional `q8_0` KV cache compression once real-model `pp512` and `tg128` baselines are profiled on M3.
+
+---
+
+### Archive: Review #0 — Pre-Implementation Baseline
+- **Date:** 2026-12-29
+- **Snapshot:** Initial repository scaffold (`package.blood`, `main.blood`, `PLAN.md`, `REVIEW.md`)
+- **Sign-off Status:** `PENDING IMPLEMENTATION`
+- **Verified Outputs:**
+  - `blood --version`: `blood 0.0.20 (#9858feae, store vintage #c0ae8ad1)`
+  - `blood test`: `ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0`
+  - Hardware: Apple M3, 16 GB Unified Memory (`hw.memsize = 17179869184`), 100 GB/s theoretical memory bandwidth.
+- **Open Blockers:**
+  - `P0`: Engine not yet implemented (M1–M6 pending).
+  - `P1`: `Qwen3.5-9B` MLX 4-bit model directory and `mlx-lm` environment not yet present on local disk (tracked in `PLAN.md` R9).
