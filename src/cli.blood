@@ -67,16 +67,31 @@ pub fn parse_args(args: [str]) -> CliArgs {
             out.enable_thinking = true
             i += 1
         } else if a == "--ctx-size" && i + 1 < args.len() {
-            out.ctx_size = (std.num.parse_u64(args[i + 1]) ?? 8192).to_u32()
+            let v = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => { out.parse_error = "invalid integer for --ctx-size: ${args[i + 1]}"; break }
+                std.Overflow { .. } => { out.parse_error = "overflow for --ctx-size: ${args[i + 1]}"; break }
+            }
+            out.ctx_size = v.to_u32()
             i += 2
         } else if a == "--max-tokens" && i + 1 < args.len() {
-            out.max_tokens = (std.num.parse_u64(args[i + 1]) ?? 128).to_u32()
+            let v = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => { out.parse_error = "invalid integer for --max-tokens: ${args[i + 1]}"; break }
+                std.Overflow { .. } => { out.parse_error = "overflow for --max-tokens: ${args[i + 1]}"; break }
+            }
+            out.max_tokens = v.to_u32()
             i += 2
         } else if a == "--temp" && i + 1 < args.len() {
-            out.temperature = (std.num.parse_f64(args[i + 1]) ?? 0.0).to_f32()
+            let v = std.num.parse_f64(args[i + 1]) catch {
+                std.Malformed { .. } => { out.parse_error = "invalid float for --temp: ${args[i + 1]}"; break }
+            }
+            out.temperature = v.to_f32()
             i += 2
         } else if a == "--seed" && i + 1 < args.len() {
-            out.seed = std.num.parse_u64(args[i + 1]) ?? 42
+            let v = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => { out.parse_error = "invalid integer for --seed: ${args[i + 1]}"; break }
+                std.Overflow { .. } => { out.parse_error = "overflow for --seed: ${args[i + 1]}"; break }
+            }
+            out.seed = v
             i += 2
         } else if a == "--bench" {
             out.bench = true
@@ -85,7 +100,15 @@ pub fn parse_args(args: [str]) -> CliArgs {
             out.serve = true
             i += 1
         } else if a == "--port" && i + 1 < args.len() {
-            out.port = (std.num.parse_u64(args[i + 1]) ?? 8080).to_u16()
+            let v = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => { out.parse_error = "invalid integer for --port: ${args[i + 1]}"; break }
+                std.Overflow { .. } => { out.parse_error = "overflow for --port: ${args[i + 1]}"; break }
+            }
+            if v == 0 || v > 65535 {
+                out.parse_error = "--port must be 1..=65535"
+                break
+            }
+            out.port = v.to_u16()
             i += 2
         } else if a == "--dump-tokens" {
             out.dump_tokens = true

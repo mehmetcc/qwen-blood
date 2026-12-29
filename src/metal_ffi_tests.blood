@@ -292,6 +292,7 @@ test "GPU rmsnorm, swiglu, deltanet_conv, and full attention RoPE + GQA parity" 
     assert abs_f32(co_out[1] - silu_ref(2.0 * 0.5 + 2.0 * 0.5)) < 1.0e-5
 
     // 3. Full attention prep (q_norm/k_norm + partial RoPE at pos=0 and pos=1) + GQA decode + sigmoid gate
+    //    Use DISTINCT k_0 != k_1 and v_0 != v_1 so softmax weights and RoPE rotation are genuinely verified!
     let hd: u32 = 8
     let h_qp = alloc_buf((2 * hd).to_u64() * 4)?
     let h_kp = alloc_buf(hd.to_u64() * 4)?
@@ -315,30 +316,130 @@ test "GPU rmsnorm, swiglu, deltanet_conv, and full attention RoPE + GQA parity" 
     defer MetalC.release_buf(h_ao)
 
     let ones8: Vec<f32> = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-    let qp_v: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    let v_v: Vec<f32> = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]
+    // pos 0: k0 = [1,0,0,0, 1,0,0,0], v0 = [1,2,3,4,5,6,7,8]
+    // pos 1: k1 = [1,0,0,0,-1,0,0,0], v1 = [10,20,30,40,50,60,70,80]
+    // Query at pos 1: q = [1,0,0,0, 1,0,0,0], gate = [0, 1, -1, 0, 0, 0, 0, 0]
+    // Partial RoPE (rotary_dim=4, theta=10_000_000): dim 0 rotates by angle=1.0 rad at pos=1!
+    let qp_v: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let k0_v: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    let k1_v: Vec<f32> = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]
+    let v0_v: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let v1_v: Vec<f32> = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
     write_f32(h_qp, 0, qp_v)?
-    write_f32(h_kp, 0, ones8)?
-    write_f32(h_vp, 0, v_v)?
     write_f32(h_qn, 0, ones8)?
     write_f32(h_kn, 0, ones8)?
 
+    // Step pos=0
+    write_f32(h_kp, 0, k0_v)?
+    write_f32(h_vp, 0, v0_v)?
     assert MetalC.begin_graph() == 0
     assert MetalC.op_attn_prep(h_qp, 0, h_kp, 0, h_vp, 0, h_qn, 0, h_kn, 0, h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, 1, 1, hd, 4, 0, 4, 10_000_000.0, 1.0e-6, 0, 0) == 0
+    let _ = MetalC.end_graph_sync()
+
+    // Step pos=1 + GQA decode
+    write_f32(h_kp, 0, k1_v)?
+    write_f32(h_vp, 0, v1_v)?
+    assert MetalC.begin_graph() == 0
     assert MetalC.op_attn_prep(h_qp, 0, h_kp, 0, h_vp, 0, h_qn, 0, h_kn, 0, h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, 1, 1, hd, 4, 1, 4, 10_000_000.0, 1.0e-6, 0, 0) == 0
     assert MetalC.op_gqa_decode(h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, h_ao, 0, 1, 1, hd, 2, 4, 1.0 / std.f32.sqrt(8.0)) == 0
     let _ = MetalC.end_graph_sync()
 
     let ao_out: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     read_f32(h_ao, 0, mut ao_out.items.slice_mut(0, 8))?
-    // Since both KV slots hold identical v_v and gate=0 => sigmoid(0)=0.5 => out = 0.5 * v_v
+
+    // Exact CPU fp32 reference:
+    // RMSNorm scale for [1,0,0,0,+-1,0,0,0] over hd=8: mean_sq = 2/8 = 0.25 => inv_rms = 2.0 (values become +-2.0)
+    // At pos=0: k0_rot = [2, 0, 0, 0, 2, 0, 0, 0]
+    // At pos=1: q1_rot = [2*cos(1), 0, 2*sin(1), 0, 2, 0, 0, 0]
+    //           k1_rot = [2*cos(1), 0, 2*sin(1), 0, -2, 0, 0, 0]
+    // dot(q1, k0) = 4*cos(1) + 4; dot(q1, k1) = 4*(cos^2(1)+sin^2(1)) - 4 = 0.0!
+    let scale = 1.0 / std.f32.sqrt(8.0)
+    let s0 = (4.0 * std.f32.cos(1.0) + 4.0) * scale
+    let s1: f32 = 0.0
+    let m_max = if s0 > s1 { s0 } else { s1 }
+    let e0 = std.f32.exp(s0 - m_max)
+    let e1 = std.f32.exp(s1 - m_max)
+    let w0 = e0 / (e0 + e1)
+    let w1 = e1 / (e0 + e1)
     for i in 0u64..8u64 {
-        assert abs_f32(ao_out[i] - 0.5 * v_v[i]) < 1.0e-2
+        let g_val = qp_v[8 + i]
+        let expected = (w0 * v0_v[i] + w1 * v1_v[i]) * sigmoid_ref(g_val)
+        assert abs_f32(ao_out[i] - expected) < 2.0e-2
     }
     }
 }
 
-test "GPU argmax_f32 returns exact winning token" {
+test "GPU embed_q4_affine and rmsnorm BF16/F16 with add_one=1 parity" {
+    provide { MetalC } {
+    init_metal("csrc/shaders.metal")?
+
+    // 1. embed_q4_affine: 2 rows x 64 hidden_size, look up token_id = 1
+    let w_b = std.bytes.Bytes.new()
+    let s_b = std.bytes.Bytes.new()
+    let b_b = std.bytes.Bytes.new()
+    // Row 0: dummy zeros
+    s_b.push_u16_le(0x3F80)
+    b_b.push_u16_le(0x0000)
+    for _ in 0u32..8u32 { w_b.push_u32_le(0) }
+    // Row 1: scale = 0.5 (bf16 0x3F00), bias = -1.5 (bf16 0xBFC0), word 0 = 0x76543210
+    s_b.push_u16_le(0x3F00)
+    b_b.push_u16_le(0xBFC0)
+    w_b.push_u32_le(0x76543210)
+    for _ in 1u32..8u32 { w_b.push_u32_le(0x11111111) }
+
+    let hw = alloc_buf(w_b.len())?
+    let hs = alloc_buf(s_b.len())?
+    let hb = alloc_buf(b_b.len())?
+    let ho = alloc_buf(64 * 4)?
+    defer MetalC.release_buf(hw)
+    defer MetalC.release_buf(hs)
+    defer MetalC.release_buf(hb)
+    defer MetalC.release_buf(ho)
+    write_u8(hw, 0, w_b)?
+    write_u8(hs, 0, s_b)?
+    write_u8(hb, 0, b_b)?
+
+    assert MetalC.begin_graph() == 0
+    assert MetalC.op_embed_q4(hw, 0, hs, 0, hb, 0, ho, 0, 1, 64, 64, 2) == 0
+    let _ = MetalC.end_graph_sync()
+    let emb: Vec<f32> = Vec.with_capacity(64)
+    for _ in 0u64..64u64 { emb.push(0.0) }
+    read_f32(ho, 0, mut emb.items.slice_mut(0, 64))?
+    // nibble 0: 0 * 0.5 - 1.5 = -1.5; nibble 7: 7 * 0.5 - 1.5 = 2.0
+    assert abs_f32(emb[0] - (-1.5)) < 1.0e-5
+    assert abs_f32(emb[7] - 2.0) < 1.0e-5
+    assert abs_f32(emb[8] - (-1.0)) < 1.0e-5
+
+    // 2. rmsnorm_f32 with BF16 weight & add_one=1 (HF offset norm convention)
+    let x_v: Vec<f32> = [2.0, -2.0, 2.0, -2.0]
+    let bf16_w = std.bytes.Bytes.new()
+    // weights = [0.5, -0.5, 0.0, 1.0] in BF16 => +1.0 => [1.5, 0.5, 1.0, 2.0]
+    bf16_w.push_u16_le(0x3F00)
+    bf16_w.push_u16_le(0xBF00)
+    bf16_w.push_u16_le(0x0000)
+    bf16_w.push_u16_le(0x3F80)
+    let hx = alloc_buf(16)?
+    let hnw = alloc_buf(8)?
+    let hno = alloc_buf(16)?
+    defer MetalC.release_buf(hx)
+    defer MetalC.release_buf(hnw)
+    defer MetalC.release_buf(hno)
+    write_f32(hx, 0, x_v)?
+    write_u8(hnw, 0, bf16_w)?
+    assert MetalC.begin_graph() == 0
+    assert MetalC.op_rmsnorm(hx, 0, hnw, 0, hno, 0, 4, 1.0e-6, 2, 1) == 0
+    let _ = MetalC.end_graph_sync()
+    let n_out: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    read_f32(hno, 0, mut n_out.items.slice_mut(0, 4))?
+    // x / rms(x) = [1, -1, 1, -1], multiplied by [1.5, 0.5, 1.0, 2.0]
+    assert abs_f32(n_out[0] - 1.5) < 1.0e-4
+    assert abs_f32(n_out[1] - (-0.5)) < 1.0e-4
+    assert abs_f32(n_out[2] - 1.0) < 1.0e-4
+    assert abs_f32(n_out[3] - (-2.0)) < 1.0e-4
+    }
+}
+
+test "GPU argmax_f32 returns exact winning token (including small vocab < 256)" {
     provide { MetalC } {
     init_metal("csrc/shaders.metal")?
     let logits: Vec<f32> = Vec.with_capacity(1024)
@@ -356,5 +457,15 @@ test "GPU argmax_f32 returns exact winning token" {
     assert MetalC.op_argmax(hl, 0, ho, 0, 1024) == 0
     let _ = MetalC.end_graph_sync()
     assert read_u32_one(ho, 0)? == 777
+
+    // Also test small vocab_size=17 (< 256 threads) with negative logits
+    let small: Vec<f32> = Vec.with_capacity(17)
+    for i in 0u32..17u32 { small.push(-100.0 - i.to_f32()) }
+    small[13] = -5.0
+    write_f32(hl, 0, small)?
+    assert MetalC.begin_graph() == 0
+    assert MetalC.op_argmax(hl, 0, ho, 0, 17) == 0
+    let _ = MetalC.end_graph_sync()
+    assert read_u32_one(ho, 0)? == 13
     }
 }

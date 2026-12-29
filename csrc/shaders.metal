@@ -625,22 +625,20 @@ kernel void argmax_f32(
     threadgroup uint tg_idx[8];
 
     float best_v = -FLT_MAX;
-    uint best_i = 0u;
-    bool has_val = false;
+    uint best_i = 0xFFFFFFFFu;
     for (uint i = tid; i < vocab_size; i += tg_size) {
         float v = logits[i];
-        if (!has_val || v > best_v) {
+        if (best_i == 0xFFFFFFFFu || v > best_v) {
             best_v = v;
             best_i = i;
-            has_val = true;
         }
     }
 
-    // Simdgroup reduction
+    // Simdgroup reduction (guarded for inactive lanes when vocab_size < tg_size)
     for (uint offset = 16u; offset > 0u; offset >>= 1u) {
         float ov = simd_shuffle_down(best_v, offset);
         uint oi = simd_shuffle_down(best_i, offset);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
+        if (oi != 0xFFFFFFFFu && (best_i == 0xFFFFFFFFu || ov > best_v || (ov == best_v && oi < best_i))) {
             best_v = ov;
             best_i = oi;
         }
@@ -657,11 +655,12 @@ kernel void argmax_f32(
         uint fi = tg_idx[0];
         uint num_simds = (tg_size + 31u) / 32u;
         for (uint s = 1u; s < num_simds; ++s) {
-            if (tg_val[s] > fv || (tg_val[s] == fv && tg_idx[s] < fi)) {
+            uint si = tg_idx[s];
+            if (si != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || tg_val[s] > fv || (tg_val[s] == fv && si < fi))) {
                 fv = tg_val[s];
-                fi = tg_idx[s];
+                fi = si;
             }
         }
-        out_idx[0] = fi;
+        out_idx[0] = (fi == 0xFFFFFFFFu) ? 0u : fi;
     }
 }

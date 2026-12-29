@@ -22,3 +22,14 @@ test "temperature sampler is deterministic for fixed seed and zero-alloc" {
     assert a == b
     assert a < 4
 }
+
+test "top_k=1 and tight top_p restrict sampling and stay zero-alloc" {
+    let logits: [f32; 5] = [1.0, 2.0, 8.0, 3.0, 0.5]
+    let cfg_k = SamplerConfig { temperature: 1.0, top_k: 1, top_p: 1.0, seed: 99 }
+    let st_k = SamplerState.new(cfg_k, 5)
+    assert run_zero_alloc_sample(mut st_k, logits) == 2
+
+    let cfg_p = SamplerConfig { temperature: 1.0, top_k: 0, top_p: 0.5, seed: 99 }
+    let st_p = SamplerState.new(cfg_p, 5)
+    assert run_zero_alloc_sample(mut st_p, logits) == 2
+}

@@ -153,6 +153,23 @@ pub fn serve_openai(
 
         let temperature = (cur.f64_or("temperature", 0.0) catch { std.json.Bad { .. } => 0.0 }).to_f32()
         let top_p = (cur.f64_or("top_p", 1.0) catch { std.json.Bad { .. } => 1.0 }).to_f32()
+        let stop_seqs: Vec<str> = []
+        let stop_opt = cur.opt_field("stop") catch { std.json.Bad { .. } => .None }
+        if stop_opt is .Some(sc) {
+            let sk = sc.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if sk is std.json.Kind.Str {
+                if (try sc.as_str()).ok() is .Some(s) {
+                    if !s.is_empty() { stop_seqs.push(move s) }
+                }
+            } else if sk is std.json.Kind.Array {
+                let sa = sc
+                while (sa.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(se) {
+                    if (try se.as_str()).ok() is .Some(s) {
+                        if !s.is_empty() { stop_seqs.push(move s) }
+                    }
+                }
+            }
+        }
         let vocab_n = model.cfg.vocab_size.to_u64()
         let sampler_cfg = qwen_blood.sampler.SamplerConfig {
             temperature,
@@ -229,7 +246,21 @@ pub fn serve_openai(
         }
 
         let reply = tok.decode(gen_ids, true)
-        let json_body = build_chat_completion_json(model_name, reply, finish_reason, prompt_ids.len(), gen_ids.len())
+        let cut_at = reply.len()
+        let hit_stop = false
+        for si in 0u64..stop_seqs.len() {
+            if (try reply.find(stop_seqs[si])).ok() is .Some(idx) {
+                if idx < cut_at {
+                    cut_at = idx
+                    hit_stop = true
+                }
+            }
+        }
+        if hit_stop {
+            finish_reason = "stop"
+        }
+        let final_reply: view str = reply[0..cut_at]
+        let json_body = build_chat_completion_json(model_name, final_reply, finish_reason, prompt_ids.len(), gen_ids.len())
         send_json_response(cfd, "200 OK", json_body)
         HttpC.close(cfd)
         continue()
