@@ -1,0 +1,232 @@
+namespace qwen_blood.metal_ffi
+
+test "Gated DeltaNet fused GPU step vs fp32 reference" {
+    provide { MetalC } {
+    init_metal("csrc/shaders.metal")?
+
+    let nk: u32 = 1
+    let nv: u32 = 2
+    let dk: u32 = 128
+    let dv: u32 = 128
+    let conv_dim: u64 = (2 * nk * dk + nv * dv).to_u64()
+
+    let conv_out: Vec<f32> = Vec.with_capacity(conv_dim)
+    for i in 0u64..conv_dim {
+        conv_out.push(((i % 17).to_f32() - 8.0) * 0.1)
+    }
+    let z_in: Vec<f32> = Vec.with_capacity((nv * dv).to_u64())
+    for i in 0u64..(nv * dv).to_u64() {
+        z_in.push(((i % 11).to_f32() - 5.0) * 0.15)
+    }
+    let a_in: Vec<f32> = [0.2, -0.3]
+    let b_in: Vec<f32> = [0.5, -0.4]
+    let a_log: Vec<f32> = [-0.5, -0.2]
+    let dt_bias: Vec<f32> = [0.1, 0.2]
+    let norm_w: Vec<f32> = Vec.with_capacity(128)
+    for _ in 0u64..128u64 { norm_w.push(1.0) }
+
+    let h_conv = alloc_buf(conv_dim * 4)?
+    let h_z = alloc_buf((nv * dv).to_u64() * 4)?
+    let h_a = alloc_buf(nv.to_u64() * 4)?
+    let h_b = alloc_buf(nv.to_u64() * 4)?
+    let h_alog = alloc_buf(nv.to_u64() * 4)?
+    let h_dt = alloc_buf(nv.to_u64() * 4)?
+    let h_nw = alloc_buf(128 * 4)?
+    let h_state = alloc_buf((nv * dv * dk).to_u64() * 4)?
+    let h_out = alloc_buf((nv * dv).to_u64() * 4)?
+    defer MetalC.release_buf(h_conv)
+    defer MetalC.release_buf(h_z)
+    defer MetalC.release_buf(h_a)
+    defer MetalC.release_buf(h_b)
+    defer MetalC.release_buf(h_alog)
+    defer MetalC.release_buf(h_dt)
+    defer MetalC.release_buf(h_nw)
+    defer MetalC.release_buf(h_state)
+    defer MetalC.release_buf(h_out)
+
+    write_f32(h_conv, 0, conv_out)?
+    write_f32(h_z, 0, z_in)?
+    write_f32(h_a, 0, a_in)?
+    write_f32(h_b, 0, b_in)?
+    write_f32(h_alog, 0, a_log)?
+    write_f32(h_dt, 0, dt_bias)?
+    write_f32(h_nw, 0, norm_w)?
+
+    assert MetalC.begin_graph() == 0
+    assert MetalC.op_deltanet_step(
+        h_conv, 0, h_z, 0, h_a, 0, h_b, 0, h_alog, 0, h_dt, 0, h_nw, 0, h_state, 0, h_out, 0,
+        nk, nv, dk, dv, 1.0e-6, 0, 0, 0
+    ) == 0
+    assert MetalC.end_graph_sync() >= 0
+
+    let gpu_out: Vec<f32> = Vec.with_capacity(256)
+    for _ in 0u64..256u64 { gpu_out.push(0.0) }
+    read_f32(h_out, 0, mut gpu_out.items.slice_mut(0, 256))?
+
+    let q2: f32 = 0.0
+    let k2: f32 = 0.0
+    for i in 0u64..128u64 {
+        q2 += conv_out[i] * conv_out[i]
+        k2 += conv_out[128 + i] * conv_out[128 + i]
+    }
+    let q_scale = (1.0 / std.f32.sqrt(q2 + 1.0e-6)) / std.f32.sqrt(128.0)
+    let k_scale = 1.0 / std.f32.sqrt(k2 + 1.0e-6)
+    let kq_dot: f32 = 0.0
+    for i in 0u64..128u64 {
+        kq_dot += (conv_out[i] * q_scale) * (conv_out[128 + i] * k_scale)
+    }
+
+    for hv in 0u64..2u64 {
+        let beta = sigmoid_ref(b_in[hv])
+        let y_ref: Vec<f32> = Vec.with_capacity(128)
+        let y2: f32 = 0.0
+        for d in 0u64..128u64 {
+            let v_val = conv_out[256 + hv * 128 + d]
+            let yv = v_val * beta * kq_dot
+            y_ref.push(yv)
+            y2 += yv * yv
+        }
+        let inv_rms = 1.0 / std.f32.sqrt(y2 / 128.0 + 1.0e-6)
+        for d in 0u64..128u64 {
+            let expected = (y_ref[d] * inv_rms) * silu_ref(z_in[hv * 128 + d])
+            let got = gpu_out[hv * 128 + d]
+            assert abs_f32(got - expected) < 1.0e-5
+        }
+    }
+
+    // Step 1 (non-zero state!): verify g decay AND (v - S @ k) * beta delta-rule update
+    let a_in2: Vec<f32> = [0.4, -0.1]
+    let b_in2: Vec<f32> = [-0.2, 0.7]
+    write_f32(h_a, 0, a_in2)?
+    write_f32(h_b, 0, b_in2)?
+    assert MetalC.begin_graph() == 0
+    assert MetalC.op_deltanet_step(
+        h_conv, 0, h_z, 0, h_a, 0, h_b, 0, h_alog, 0, h_dt, 0, h_nw, 0, h_state, 0, h_out, 0,
+        nk, nv, dk, dv, 1.0e-6, 0, 0, 0
+    ) == 0
+    assert MetalC.end_graph_sync() >= 0
+    read_f32(h_out, 0, mut gpu_out.items.slice_mut(0, 256))?
+
+    let k2_norm: f32 = k2 / (k2 + 1.0e-6)
+    for hv in 0u64..2u64 {
+        let beta0 = sigmoid_ref(b_in[hv])
+        let beta1 = sigmoid_ref(b_in2[hv])
+        let g1 = std.f32.exp(-std.f32.exp(a_log[hv]) * softplus_ref(a_in2[hv] + dt_bias[hv]))
+        let coeff = g1 * beta0 + (1.0 - g1 * beta0 * k2_norm) * beta1
+        let y_ref: Vec<f32> = Vec.with_capacity(128)
+        let y2: f32 = 0.0
+        for d in 0u64..128u64 {
+            let v_val = conv_out[256 + hv * 128 + d]
+            let yv = v_val * coeff * kq_dot
+            y_ref.push(yv)
+            y2 += yv * yv
+        }
+        let inv_rms = 1.0 / std.f32.sqrt(y2 / 128.0 + 1.0e-6)
+        for d in 0u64..128u64 {
+            let expected = (y_ref[d] * inv_rms) * silu_ref(z_in[hv * 128 + d])
+            let got = gpu_out[hv * 128 + d]
+            assert abs_f32(got - expected) < 1.0e-5
+        }
+    }
+    }
+}
+
+test "GPU deltanet_conv and full attention RoPE + multi-head GQA parity" {
+    provide { MetalC } {
+    init_metal("csrc/shaders.metal")?
+
+    // 1. DeltaNet 4-tap conv1d shift + silu (2 steps)
+    let h_qkv = alloc_buf(16)?
+    let h_cst = alloc_buf(3 * 16)?
+    let h_cw = alloc_buf(4 * 16)?
+    let h_co = alloc_buf(16)?
+    defer MetalC.release_buf(h_qkv)
+    defer MetalC.release_buf(h_cst)
+    defer MetalC.release_buf(h_cw)
+    defer MetalC.release_buf(h_co)
+    let qkv0: Vec<f32> = [1.0, 2.0, -1.0, 0.5]
+    let cw: Vec<f32> = [
+        0.1, 0.2, 0.3, 0.4,
+        0.5, 0.5, 0.5, 0.5,
+        1.0, 0.0, 0.0, 1.0,
+        0.2, 0.2, 0.2, 0.2,
+    ]
+    write_f32(h_qkv, 0, qkv0)?
+    write_f32(h_cw, 0, cw)?
+    assert MetalC.begin_graph() == 0
+    assert MetalC.op_deltanet_conv(h_qkv, 0, h_cst, 0, h_cw, 0, h_co, 0, 4, 4, 0) == 0
+    assert MetalC.op_deltanet_conv(h_qkv, 0, h_cst, 0, h_cw, 0, h_co, 0, 4, 4, 0) == 0
+    assert MetalC.end_graph_sync() >= 0
+    let co_out: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    read_f32(h_co, 0, mut co_out.items.slice_mut(0, 4))?
+    assert abs_f32(co_out[0] - silu_ref(1.0 * 0.3 + 1.0 * 0.4)) < 1.0e-5
+    assert abs_f32(co_out[1] - silu_ref(2.0 * 0.5 + 2.0 * 0.5)) < 1.0e-5
+
+    // 2. Full attention prep (q_norm/k_norm + partial RoPE) + 4Q/2KV GQA decode + sigmoid gate
+    let hd: u32 = 8
+    let h_qp = alloc_buf(4 * (2 * hd).to_u64() * 4)?
+    let h_kp = alloc_buf(2 * hd.to_u64() * 4)?
+    let h_vp = alloc_buf(2 * hd.to_u64() * 4)?
+    let h_qn = alloc_buf(hd.to_u64() * 4)?
+    let h_kn = alloc_buf(hd.to_u64() * 4)?
+    let h_qo = alloc_buf(4 * hd.to_u64() * 4)?
+    let h_go = alloc_buf(4 * hd.to_u64() * 4)?
+    let h_kc = alloc_buf(2 * 4 * hd.to_u64() * 2)?
+    let h_vc = alloc_buf(2 * 4 * hd.to_u64() * 2)?
+    let h_ao = alloc_buf(4 * hd.to_u64() * 4)?
+    defer MetalC.release_buf(h_qp)
+    defer MetalC.release_buf(h_kp)
+    defer MetalC.release_buf(h_vp)
+    defer MetalC.release_buf(h_qn)
+    defer MetalC.release_buf(h_kn)
+    defer MetalC.release_buf(h_qo)
+    defer MetalC.release_buf(h_go)
+    defer MetalC.release_buf(h_kc)
+    defer MetalC.release_buf(h_vc)
+    defer MetalC.release_buf(h_ao)
+
+    let ones8: Vec<f32> = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    let qp_v: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let k0_v: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    let k1_v: Vec<f32> = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]
+    let v0_v: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let v1_v: Vec<f32> = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
+    for h in 0u64..4u64 { write_f32(h_qp, h * 64, qp_v)? }
+    write_f32(h_qn, 0, ones8)?
+    write_f32(h_kn, 0, ones8)?
+
+    write_f32(h_kp, 0, k0_v)?
+    write_f32(h_vp, 0, v0_v)?
+    write_f32(h_kp, 32, k1_v)?
+    write_f32(h_vp, 32, ones8)?
+    assert MetalC.begin_graph() == 0
+    assert MetalC.op_attn_prep(h_qp, 0, h_kp, 0, h_vp, 0, h_qn, 0, h_kn, 0, h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, 4, 2, hd, 4, 0, 4, 10_000_000.0, 1.0e-6, 0, 0) == 0
+    assert MetalC.end_graph_sync() >= 0
+
+    write_f32(h_kp, 0, k1_v)?
+    write_f32(h_vp, 0, v1_v)?
+    write_f32(h_kp, 32, k0_v)?
+    write_f32(h_vp, 32, ones8)?
+    assert MetalC.begin_graph() == 0
+    assert MetalC.op_attn_prep(h_qp, 0, h_kp, 0, h_vp, 0, h_qn, 0, h_kn, 0, h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, 4, 2, hd, 4, 1, 4, 10_000_000.0, 1.0e-6, 0, 0) == 0
+    assert MetalC.op_gqa_decode(h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, h_ao, 0, 4, 2, hd, 2, 4, 1.0 / std.f32.sqrt(8.0)) == 0
+    assert MetalC.end_graph_sync() >= 0
+
+    let ao_out: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let scale = 1.0 / std.f32.sqrt(8.0)
+    let s0 = (4.0 * std.f32.cos(1.0) + 4.0) * scale
+    let s1: f32 = 0.0
+    let m_max = if s0 > s1 { s0 } else { s1 }
+    let e0 = std.f32.exp(s0 - m_max)
+    let e1 = std.f32.exp(s1 - m_max)
+    let w0 = e0 / (e0 + e1)
+    let w1 = e1 / (e0 + e1)
+    for head in 0u64..4u64 {
+        read_f32(h_ao, head * 32, mut ao_out.items.slice_mut(0, 8))?
+        for i in 0u64..8u64 {
+            let value = if head < 2 { w0 * v0_v[i] + w1 * v1_v[i] } else { 1.0 }
+            assert abs_f32(ao_out[i] - value * sigmoid_ref(qp_v[8 + i])) < 2.0e-2
+        }
+    }
+    }
+}

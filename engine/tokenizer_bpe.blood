@@ -1,0 +1,164 @@
+namespace qwen_blood.tokenizer
+
+priv fn bpe_encode_chunk(tok: Tokenizer, chunk: [u8], mut out_ids: Vec<u32>) {
+    if chunk.is_empty() { return }
+    let symbols: Vec<str> = Vec.with_capacity(chunk.len())
+    for i in 0u64..chunk.len() {
+        let b = chunk[i].to_u64()
+        symbols.push(tok.byte_encoder[b].clone())
+    }
+
+    // Standard greedy BPE merge loop
+    while symbols.len() > 1 {
+        let best_rank: u32 = 4_294_967_295
+        let best_idx: u64 = 0
+        let found = false
+        for i in 0u64..(symbols.len() - 1) {
+            let key = pair_key(symbols[i], symbols[i + 1])
+            if tok.merges.lookup(key) is .Some(r) {
+                if r < best_rank {
+                    best_rank = r
+                    best_idx = i
+                    found = true
+                }
+            }
+        }
+        if !found { break }
+
+        let merged = std.bytes.Bytes.with_capacity(symbols[best_idx].len() + symbols[best_idx + 1].len())
+        merged.push_str(symbols[best_idx])
+        merged.push_str(symbols[best_idx + 1])
+        let merged_str = merged.to_str() ?? ""
+
+        let next_syms: Vec<str> = Vec.with_capacity(symbols.len() - 1)
+        let i: u64 = 0
+        while i < symbols.len() {
+            if i == best_idx {
+                next_syms.push(merged_str.clone())
+                i += 2
+            } else {
+                next_syms.push(symbols[i].clone())
+                i += 1
+            }
+        }
+        symbols = move next_syms
+    }
+
+    for i in 0u64..symbols.len() {
+        if tok.vocab.lookup(symbols[i]) is .Some(id) {
+            out_ids.push(id)
+        }
+    }
+}
+
+priv fn match_special_at(tok: Tokenizer, text: [u8], pos: u64) -> Option<(u32, u64)> {
+    for i in 0u64..tok.specials.len() {
+        let sp = tok.specials[i].content
+        let slen = sp.len()
+        if slen == 0 || pos + slen > text.len() { continue }
+        let matched = for j in 0u64..slen {
+            if text[pos + j] != sp.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some((tok.specials[i].id, slen))
+        }
+    }
+    .None
+}
+
+/// Encodes UTF-8 text into Qwen3.5 token IDs (recognizing special tokens if `allow_special` is true).
+pub fn Tokenizer.encode(tok: Tokenizer, text: str, allow_special: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+
+    while pos < n {
+        if allow_special {
+            if match_special_at(tok, bytes, pos) is .Some((sp_id, sp_len)) {
+                if pos > seg_start {
+                    let seg = bytes[seg_start..pos]
+                    let spans = pretokenize_spans(seg)
+                    for si in 0u64..spans.len() {
+                        let (a, b) = spans[si]
+                        bpe_encode_chunk(tok, seg[a..b], mut out)
+                    }
+                }
+                out.push(sp_id)
+                pos += sp_len
+                seg_start = pos
+                continue
+            }
+        }
+        pos += 1
+    }
+
+    if seg_start < n {
+        let seg = bytes[seg_start..n]
+        let spans = pretokenize_spans(seg)
+        for si in 0u64..spans.len() {
+            let (a, b) = spans[si]
+            bpe_encode_chunk(tok, seg[a..b], mut out)
+        }
+    }
+    out
+}
+
+/// Decodes a single token ID into raw UTF-8 bytes, appending to `out`.
+pub fn Tokenizer.decode_token_bytes(tok: Tokenizer, id: u32, skip_special: bool, mut out: std.bytes.Bytes) {
+    if skip_special && tok.special_id_set.contains(id) {
+        return
+    }
+    let idx = id.to_u64()
+    if idx >= tok.id_to_piece.len() { return }
+    let piece = tok.id_to_piece[idx]
+    if tok.special_id_set.contains(id) {
+        out.push_str(piece)
+        return
+    }
+    // Map GPT-2 byte-level unicode codepoints back to raw bytes
+    let pb: [u8] = piece
+    let pos: u64 = 0
+    while pos < pb.len() {
+        let (cp, step) = decode_utf8_at(pb, pos)
+        if tok.byte_decoder.lookup(cp) is .Some(b) {
+            out.push_byte(b)
+        }
+        pos += step
+    }
+}
+
+/// Decodes a full sequence of token IDs into a UTF-8 string.
+pub fn Tokenizer.decode(tok: Tokenizer, ids: [u32], skip_special: bool) -> str {
+    let buf = std.bytes.Bytes.with_capacity(ids.len() * 4)
+    for i in 0u64..ids.len() {
+        tok.decode_token_bytes(ids[i], skip_special, mut buf)
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Formats a chat conversation using Qwen3.5's exact `chat_template.jinja` format.
+pub fn format_chat_prompt(messages: [ChatMessage], enable_thinking: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    for i in 0u64..messages.len() {
+        let role = messages[i].role
+        let content = messages[i].content.trim()
+        out.push_str("<|im_start|>")
+        out.push_str(role)
+        out.push_byte('\n')
+        out.push_str(content)
+        out.push_str("<|im_end|>\n")
+    }
+    out.push_str("<|im_start|>assistant\n")
+    if enable_thinking {
+        out.push_str("<think>\n")
+    } else {
+        out.push_str("<think>\n\n</think>\n\n")
+    }
+    out.to_str() ?? ""
+}

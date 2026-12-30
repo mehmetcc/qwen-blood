@@ -15,12 +15,11 @@ This is a Blood (`v0.0.20`) package (`package.blood` + `.blood` files + macOS Ob
 - **Keep `PLAN.md` and `REVIEW.md` current:** Follow the Reviewing Agent Guidelines in `REVIEW.md` and update `PLAN.md`'s risk tracker for any systemic issue.
 
 ## Codebase Quick Index
-- **Entry & CLI:** `main.blood`, `src/cli.blood`, `src/http_server.blood`, `csrc/http_posix.c`.
-- **Config & Weights:** `src/config.blood`, `src/safetensors.blood`, `src/safetensors_tests.blood`.
-- **Tokenizer & Chat:** `src/tokenizer.blood`, `src/tokenizer_tests.blood`.
-- **Decoder & Sampler:** `src/model.blood`, `src/model_tests.blood`, `src/sampler.blood`, `src/sampler_tests.blood`.
-- **Metal FFI & Shaders:** `src/metal_ffi.blood`, `src/metal_ffi_tests.blood`, `csrc/metal_bridge.h`, `csrc/metal_bridge.m`, `csrc/shaders.metal`.
-- **Parity & Benchmarks:** `scripts/parity_check.py`, `scripts/bench_vs_mlx.py`.
+- **Entry & CLI:** `main.blood`, `cli/args.blood`, `cli/http_server.blood`, `csrc/http_posix.c`.
+- **Format & Weights:** `format/safetensors.blood`.
+- **Engine (Config, Tokenizer, Decoder, Sampler):** `engine/config.blood`, `engine/tokenizer_{load,pretok,bpe}.blood`, `engine/model_{types,load,forward}.blood`, `engine/sampler.blood`.
+- **GPU & Metal FFI:** `gpu/metal.blood`, `csrc/metal_bridge.h`, `csrc/metal_internal.h`, `csrc/metal_core.m`, `csrc/metal_ops.m`, `csrc/shaders.metal`, `csrc/shaders/{common_gemv,deltanet,attention}.metal`.
+- **Tests & Benchmarks:** `tests/{safetensors,tokenizer,sampler,model,metal_gemv,metal_attn}_tests.blood`, `scripts/{parity_check,bench_vs_mlx,check_swap}.py`.
 
 ## Git Commit Attribution
 - Every commit authored or assisted by an AI coding agent should attribute the agent cleanly using `Co-authored-by:` (and `Signed-off-by:` when appropriate) with the agent's **official GitHub noreply identity** (or verified vendor account) so commits link to the right profile in GitHub's commit history and Contributors tab.

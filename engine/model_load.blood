@@ -1,0 +1,275 @@
+namespace qwen_blood.model
+
+priv fn lookup_dense(
+    idx: qwen_blood.safetensors.ShardIndex,
+    shard_handles: [u32],
+    name: str,
+) -> DenseTensor fails { ModelError } {
+    let .Some(meta) = idx.tensors.get_view(name) else {
+        fail model_err("missing required tensor: $name")
+    }
+    let sh = meta.shard_index.to_u64()
+    if sh >= shard_handles.len() {
+        fail model_err("invalid shard index for $name")
+    }
+    DenseTensor {
+        buf: shard_handles[sh],
+        off: meta.data_offset,
+        dtype: meta.dtype.code(),
+    }
+}
+
+priv fn lookup_q4(
+    idx: qwen_blood.safetensors.ShardIndex,
+    shard_handles: [u32],
+    prefix: str,
+    group_size: u32,
+) -> Q4Tensor fails { ModelError } {
+    let w_name = "${prefix}.weight"
+    let s_name = "${prefix}.scales"
+    let b_name = "${prefix}.biases"
+
+    let .Some(wm) = idx.tensors.get_view(w_name) else {
+        fail model_err("missing required q4 tensor: $w_name")
+    }
+    let .Some(sm) = idx.tensors.get_view(s_name) else {
+        fail model_err("missing required q4 tensor: $s_name")
+    }
+    let .Some(bm) = idx.tensors.get_view(b_name) else {
+        fail model_err("missing required q4 tensor: $b_name")
+    }
+    if !(wm.dtype is .U32) {
+        fail model_err("$w_name must be U32 packed 4-bit")
+    }
+    if !(sm.dtype is .F16) && !(sm.dtype is .BF16) {
+        fail model_err("$s_name must be F16 or BF16")
+    }
+    if sm.dtype != bm.dtype {
+        fail model_err("$s_name and $b_name dtypes must match")
+    }
+    if wm.shape.len() != 2 || sm.shape.len() != 2 || bm.shape.len() != 2 {
+        fail model_err("$prefix tensors must be 2D")
+    }
+    let out_f = wm.shape[0].to_u32()
+    let in_f = (wm.shape[1] * 8).to_u32()
+    if (in_f % group_size) != 0 {
+        fail model_err("$w_name in_features=$in_f not divisible by group_size=$group_size")
+    }
+    let expected_groups = (in_f / group_size).to_u64()
+    if sm.shape[0] != wm.shape[0] || sm.shape[1] != expected_groups {
+        fail model_err("$s_name shape mismatch: expected [${wm.shape[0]}, $expected_groups]")
+    }
+    if bm.shape[0] != wm.shape[0] || bm.shape[1] != expected_groups {
+        fail model_err("$b_name shape mismatch: expected [${wm.shape[0]}, $expected_groups]")
+    }
+    if (wm.data_offset % 4) != 0 || (sm.data_offset % 2) != 0 || (bm.data_offset % 2) != 0 {
+        fail model_err("$prefix tensor offsets not naturally aligned for Metal")
+    }
+    Q4Tensor {
+        w_buf: shard_handles[wm.shard_index.to_u64()],
+        w_off: wm.data_offset,
+        s_buf: shard_handles[sm.shard_index.to_u64()],
+        s_off: sm.data_offset,
+        b_buf: shard_handles[bm.shard_index.to_u64()],
+        b_off: bm.data_offset,
+        scale_dtype: sm.dtype.code(),
+        out_features: out_f,
+        in_features: in_f,
+    }
+}
+
+/// Loads a Qwen3.5 MLX 4-bit model directory with zero-copy `mmap` shards and pre-allocated state buffers.
+pub fn load_model(
+    model_dir: str,
+    shader_path: str,
+    max_ctx: u32,
+) -> QwenModel needs { std.sys.Fs, qwen_blood.metal_ffi.MetalC } fails { ModelError } {
+    let cfg = qwen_blood.config.load_config(model_dir) catch {
+        qwen_blood.config.ConfigError { message } => fail model_err(message)
+    }
+    let idx = qwen_blood.safetensors.load_shard_index(model_dir) catch {
+        qwen_blood.safetensors.SafetensorsError { message } => fail model_err(message)
+    }
+
+    // Detect tensor naming prefix (`language_model.model.` vs `model.`)
+    let model_prefix = if idx.tensors.contains("language_model.model.embed_tokens.weight") {
+        "language_model.model."
+    } else if idx.tensors.contains("model.embed_tokens.weight") {
+        "model."
+    } else {
+        fail model_err("could not find embed_tokens.weight under language_model.model. or model.")
+    }
+    let .Some(scales) = idx.tensors.get_view("${model_prefix}embed_tokens.scales") else {
+        fail model_err("missing embedding scales")
+    }
+    qwen_blood.metal_ffi.init_metal(shader_path, scales.dtype.code()) catch {
+        qwen_blood.metal_ffi.MetalError { message } => fail model_err(message)
+    }
+    let _ = check_memory_budget(cfg, max_ctx)?
+
+    // Zero-copy mmap every safetensors shard once into Metal unified memory
+    let shard_handles: Vec<u32> = Vec.with_capacity(idx.shard_paths.len())
+    errdefer {
+        for si in 0u64..shard_handles.len() {
+            qwen_blood.metal_ffi.MetalC.release_buf(shard_handles[si])
+        }
+    }
+    for i in 0u64..idx.shard_paths.len() {
+        let h = qwen_blood.metal_ffi.mmap_shard(idx.shard_paths[i]) catch {
+            qwen_blood.metal_ffi.MetalError { message } => fail model_err(message)
+        }
+        shard_handles.push(h)
+    }
+
+    let head_prefix = if idx.tensors.contains("language_model.lm_head.weight") {
+        "language_model.lm_head"
+    } else if idx.tensors.contains("lm_head.weight") {
+        "lm_head"
+    } else if cfg.tie_word_embeddings {
+        "${model_prefix}embed_tokens"
+    } else {
+        fail model_err("could not find lm_head.weight")
+    }
+
+    // Detect MLX vs HF norm offset convention via layer 0 conv1d.weight shape
+    let norm_add_one: u32 = 0
+    let c0_name = "${model_prefix}layers.0.linear_attn.conv1d.weight"
+    if idx.tensors.get_view(c0_name) is .Some(cm) {
+        if cm.shape.len() == 3 && cm.shape[2] != 1 {
+            norm_add_one = 1
+        }
+    }
+
+    let gs = cfg.quant.group_size
+    let embed_tokens = lookup_q4(idx, shard_handles, "${model_prefix}embed_tokens", gs)?
+    let final_norm = lookup_dense(idx, shard_handles, "${model_prefix}norm.weight")?
+    let lm_head = lookup_q4(idx, shard_handles, head_prefix, gs)?
+
+    let layers: Vec<LayerWeights> = Vec.with_capacity(cfg.num_hidden_layers.to_u64())
+    let lin_idx: u32 = 0
+    let full_idx: u32 = 0
+
+    for i in 0u32..cfg.num_hidden_layers {
+        let lp = "${model_prefix}layers.${i}"
+        let in_norm = lookup_dense(idx, shard_handles, "${lp}.input_layernorm.weight")?
+        let post_norm = lookup_dense(idx, shard_handles, "${lp}.post_attention_layernorm.weight")?
+        let gate_proj = lookup_q4(idx, shard_handles, "${lp}.mlp.gate_proj", gs)?
+        let up_proj = lookup_q4(idx, shard_handles, "${lp}.mlp.up_proj", gs)?
+        let down_proj = lookup_q4(idx, shard_handles, "${lp}.mlp.down_proj", gs)?
+
+        let is_linear = cfg.layer_types[i.to_u64()] is .LinearAttention
+        if is_linear {
+            let lw = LayerWeights {
+                is_linear: true,
+                layer_state_idx: lin_idx,
+                input_layernorm: in_norm,
+                post_attention_layernorm: post_norm,
+                in_proj_qkv: lookup_q4(idx, shard_handles, "${lp}.linear_attn.in_proj_qkv", gs)?,
+                in_proj_z: lookup_q4(idx, shard_handles, "${lp}.linear_attn.in_proj_z", gs)?,
+                in_proj_b: lookup_q4(idx, shard_handles, "${lp}.linear_attn.in_proj_b", gs)?,
+                in_proj_a: lookup_q4(idx, shard_handles, "${lp}.linear_attn.in_proj_a", gs)?,
+                conv1d_w: lookup_dense(idx, shard_handles, "${lp}.linear_attn.conv1d.weight")?,
+                a_log: lookup_dense(idx, shard_handles, "${lp}.linear_attn.A_log")?,
+                dt_bias: lookup_dense(idx, shard_handles, "${lp}.linear_attn.dt_bias")?,
+                lin_norm: lookup_dense(idx, shard_handles, "${lp}.linear_attn.norm.weight")?,
+                out_proj: lookup_q4(idx, shard_handles, "${lp}.linear_attn.out_proj", gs)?,
+                q_proj: empty_q4(),
+                k_proj: empty_q4(),
+                v_proj: empty_q4(),
+                o_proj: empty_q4(),
+                q_norm: empty_dense(),
+                k_norm: empty_dense(),
+                gate_proj,
+                up_proj,
+                down_proj,
+            }
+            layers.push(lw)
+            lin_idx += 1
+        } else {
+            let qn = lookup_dense(idx, shard_handles, "${lp}.self_attn.q_norm.weight")?
+            let kn = lookup_dense(idx, shard_handles, "${lp}.self_attn.k_norm.weight")?
+            if qn.dtype != kn.dtype {
+                fail model_err("layer $i q_norm and k_norm dtypes must match")
+            }
+            let lw = LayerWeights {
+                is_linear: false,
+                layer_state_idx: full_idx,
+                input_layernorm: in_norm,
+                post_attention_layernorm: post_norm,
+                in_proj_qkv: empty_q4(),
+                in_proj_z: empty_q4(),
+                in_proj_b: empty_q4(),
+                in_proj_a: empty_q4(),
+                conv1d_w: empty_dense(),
+                a_log: empty_dense(),
+                dt_bias: empty_dense(),
+                lin_norm: empty_dense(),
+                out_proj: empty_q4(),
+                q_proj: lookup_q4(idx, shard_handles, "${lp}.self_attn.q_proj", gs)?,
+                k_proj: lookup_q4(idx, shard_handles, "${lp}.self_attn.k_proj", gs)?,
+                v_proj: lookup_q4(idx, shard_handles, "${lp}.self_attn.v_proj", gs)?,
+                o_proj: lookup_q4(idx, shard_handles, "${lp}.self_attn.o_proj", gs)?,
+                q_norm: qn,
+                k_norm: kn,
+                gate_proj,
+                up_proj,
+                down_proj,
+            }
+            layers.push(lw)
+            full_idx += 1
+        }
+    }
+
+    // Pre-allocate static runtime buffers ONCE (with errdefer cleanup on partial failure)
+    let scratch = compute_scratch_layout(cfg)
+    let scratch_buf = qwen_blood.metal_ffi.alloc_buf(scratch.total_bytes) catch {
+        qwen_blood.metal_ffi.MetalError { message } => fail model_err(message)
+    }
+    errdefer qwen_blood.metal_ffi.MetalC.release_buf(scratch_buf)
+
+    let delta_state_layer_bytes = cfg.linear_num_value_heads.to_u64() * cfg.linear_value_head_dim.to_u64() * cfg.linear_key_head_dim.to_u64() * 4
+    let delta_total = if lin_idx > 0 { lin_idx.to_u64() * delta_state_layer_bytes } else { 256 }
+    let delta_state_buf = qwen_blood.metal_ffi.alloc_buf(delta_total) catch {
+        qwen_blood.metal_ffi.MetalError { message } => fail model_err(message)
+    }
+    errdefer qwen_blood.metal_ffi.MetalC.release_buf(delta_state_buf)
+
+    let conv_dim = (cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 + cfg.linear_num_value_heads * cfg.linear_value_head_dim).to_u64()
+    let conv_state_layer_bytes = (cfg.linear_conv_kernel_dim.to_u64() - 1) * conv_dim * 4
+    let conv_total = if lin_idx > 0 { lin_idx.to_u64() * conv_state_layer_bytes } else { 256 }
+    let conv_state_buf = qwen_blood.metal_ffi.alloc_buf(conv_total) catch {
+        qwen_blood.metal_ffi.MetalError { message } => fail model_err(message)
+    }
+    errdefer qwen_blood.metal_ffi.MetalC.release_buf(conv_state_buf)
+
+    let kv_layer_bytes = max_ctx.to_u64() * cfg.num_key_value_heads.to_u64() * cfg.head_dim.to_u64() * 2
+    let kv_total = if full_idx > 0 { full_idx.to_u64() * kv_layer_bytes } else { 256 }
+    let k_cache_buf = qwen_blood.metal_ffi.alloc_buf(kv_total) catch {
+        qwen_blood.metal_ffi.MetalError { message } => fail model_err(message)
+    }
+    errdefer qwen_blood.metal_ffi.MetalC.release_buf(k_cache_buf)
+    let v_cache_buf = qwen_blood.metal_ffi.alloc_buf(kv_total) catch {
+        qwen_blood.metal_ffi.MetalError { message } => fail model_err(message)
+    }
+
+    QwenModel {
+        cfg,
+        max_ctx,
+        pos: 0,
+        norm_add_one,
+        shard_handles,
+        embed_tokens,
+        final_norm,
+        lm_head,
+        layers,
+        scratch_buf,
+        scratch,
+        delta_state_buf,
+        delta_state_layer_bytes,
+        conv_state_buf,
+        conv_state_layer_bytes,
+        k_cache_buf,
+        v_cache_buf,
+        kv_layer_bytes,
+    }
+}

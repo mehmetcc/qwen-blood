@@ -1,0 +1,219 @@
+namespace qwen_blood.model
+
+priv const PREFILL_TILE: u32 = 32
+
+pub struct ModelError {
+    pub message: str
+}
+
+priv fn model_err(msg: str) -> ModelError {
+    ModelError { message: msg.clone() }
+}
+
+@derive(Copy)
+pub struct Q4Tensor {
+    pub w_buf: u32
+    pub w_off: u64
+    pub s_buf: u32
+    pub s_off: u64
+    pub b_buf: u32
+    pub b_off: u64
+    pub scale_dtype: u32
+    pub out_features: u32
+    pub in_features: u32
+}
+
+@derive(Copy)
+pub struct DenseTensor {
+    pub buf: u32
+    pub off: u64
+    pub dtype: u32
+}
+
+pub struct LayerWeights {
+    pub is_linear: bool
+    pub layer_state_idx: u32 // index into linear_states (0..23) or full_kv (0..7)
+    pub input_layernorm: DenseTensor
+    pub post_attention_layernorm: DenseTensor
+
+    // Linear attention (Gated DeltaNet) weights
+    pub in_proj_qkv: Q4Tensor
+    pub in_proj_z: Q4Tensor
+    pub in_proj_b: Q4Tensor
+    pub in_proj_a: Q4Tensor
+    pub conv1d_w: DenseTensor
+    pub a_log: DenseTensor
+    pub dt_bias: DenseTensor
+    pub lin_norm: DenseTensor
+    pub out_proj: Q4Tensor
+
+    // Full attention (GQA + output gate) weights
+    pub q_proj: Q4Tensor
+    pub k_proj: Q4Tensor
+    pub v_proj: Q4Tensor
+    pub o_proj: Q4Tensor
+    pub q_norm: DenseTensor
+    pub k_norm: DenseTensor
+
+    // SwiGLU MLP weights
+    pub gate_proj: Q4Tensor
+    pub up_proj: Q4Tensor
+    pub down_proj: Q4Tensor
+}
+
+pub struct ScratchLayout {
+    pub total_bytes: u64
+    pub token_stride: u64
+    pub off_hidden: u64
+    pub off_norm: u64
+    pub off_qkv: u64      // max(conv_dim=8192, q_proj=8192) floats
+    pub off_z: u64        // value_dim=4096 (or gate_out=4096) floats
+    pub off_conv_out: u64 // conv_dim=8192 (or q_out=4096) floats
+    pub off_k_proj: u64   // kv_dim=1024 floats
+    pub off_v_proj: u64   // kv_dim=1024 floats
+    pub off_a: u64        // num_v_heads=32 floats
+    pub off_b: u64        // num_v_heads=32 floats
+    pub off_attn_out: u64 // 4096 floats
+    pub off_mlp_gate: u64 // intermediate_size=12288 floats
+    pub off_mlp_up: u64   // intermediate_size=12288 floats
+    pub off_logits: u64   // vocab_size=248320 floats
+    pub off_argmax: u64   // 1 u32 (4 bytes)
+}
+
+pub struct QwenModel {
+    pub cfg: qwen_blood.config.ModelConfig
+    pub max_ctx: u32
+    pub pos: u32
+    pub norm_add_one: u32
+    pub shard_handles: Vec<u32>
+
+    pub embed_tokens: Q4Tensor
+    pub final_norm: DenseTensor
+    pub lm_head: Q4Tensor
+    pub layers: Vec<LayerWeights>
+
+    // Static pre-allocated GPU buffers (zero allocation during decode!)
+    pub scratch_buf: u32
+    pub scratch: ScratchLayout
+    pub delta_state_buf: u32
+    pub delta_state_layer_bytes: u64
+    pub conv_state_buf: u32
+    pub conv_state_layer_bytes: u64
+    pub k_cache_buf: u32
+    pub v_cache_buf: u32
+    pub kv_layer_bytes: u64
+}
+
+priv fn align256(x: u64) -> u64 {
+    (x + 255) & (~255u64)
+}
+
+priv fn empty_q4() -> Q4Tensor {
+    Q4Tensor {
+        w_buf: 0, w_off: 0, s_buf: 0, s_off: 0, b_buf: 0, b_off: 0,
+        scale_dtype: 2, out_features: 0, in_features: 0,
+    }
+}
+
+priv fn empty_dense() -> DenseTensor {
+    DenseTensor { buf: 0, off: 0, dtype: 0 }
+}
+
+pub fn compute_scratch_layout(cfg: qwen_blood.config.ModelConfig) -> ScratchLayout {
+    let h = cfg.hidden_size.to_u64()
+    let conv_dim = (cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 + cfg.linear_num_value_heads * cfg.linear_value_head_dim).to_u64()
+    let q_proj_dim = (cfg.num_attention_heads * cfg.head_dim * 2).to_u64()
+    let qkv_max = if conv_dim > q_proj_dim { conv_dim } else { q_proj_dim }
+    let val_dim = (cfg.linear_num_value_heads * cfg.linear_value_head_dim).to_u64()
+    let q_dim = (cfg.num_attention_heads * cfg.head_dim).to_u64()
+    let z_max = if val_dim > q_dim { val_dim } else { q_dim }
+    let kv_dim = (cfg.num_key_value_heads * cfg.head_dim).to_u64()
+    let nv = cfg.linear_num_value_heads.to_u64()
+    let inter = cfg.intermediate_size.to_u64()
+    let vocab = cfg.vocab_size.to_u64()
+
+    let off: u64 = 0
+    let off_hidden = off; off = align256(off + h * 4)
+    let off_norm = off; off = align256(off + h * 4)
+    let off_qkv = off; off = align256(off + qkv_max * 4)
+    let off_z = off; off = align256(off + z_max * 4)
+    let off_conv_out = off; off = align256(off + qkv_max * 4)
+    let off_k_proj = off; off = align256(off + kv_dim * 4)
+    let off_v_proj = off; off = align256(off + kv_dim * 4)
+    let off_a = off; off = align256(off + nv * 4)
+    let off_b = off; off = align256(off + nv * 4)
+    let off_attn_out = off; off = align256(off + z_max * 4)
+    let off_mlp_gate = off; off = align256(off + inter * 4)
+    let off_mlp_up = off; off = align256(off + inter * 4)
+    let token_stride = off
+    off *= PREFILL_TILE.to_u64()
+    let off_logits = off; off = align256(off + vocab * 4)
+    let off_argmax = off; off = align256(off + 16)
+
+    ScratchLayout {
+        total_bytes: off,
+        token_stride,
+        off_hidden,
+        off_norm,
+        off_qkv,
+        off_z,
+        off_conv_out,
+        off_k_proj,
+        off_v_proj,
+        off_a,
+        off_b,
+        off_attn_out,
+        off_mlp_gate,
+        off_mlp_up,
+        off_logits,
+        off_argmax,
+    }
+}
+
+/// Checks Apple M3 unified memory headroom before allocating runtime KV/DeltaNet buffers.
+pub fn check_memory_budget(
+    cfg: qwen_blood.config.ModelConfig,
+    max_ctx: u32,
+) -> (u64, u64) needs { qwen_blood.metal_ffi.MetalC } fails { ModelError } {
+    if max_ctx == 0 || max_ctx > cfg.max_position_embeddings {
+        fail model_err("invalid --ctx-size $max_ctx (must be 1..=${cfg.max_position_embeddings})")
+    }
+    let n_full = cfg.count_full_layers().to_u64()
+    let n_lin = cfg.count_linear_layers().to_u64()
+    let kv_bytes = n_full * 2 * max_ctx.to_u64() * cfg.num_key_value_heads.to_u64() * cfg.head_dim.to_u64() * 2
+    let delta_bytes = n_lin * cfg.linear_num_value_heads.to_u64() * cfg.linear_value_head_dim.to_u64() * cfg.linear_key_head_dim.to_u64() * 4
+    let conv_dim = (cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 + cfg.linear_num_value_heads * cfg.linear_value_head_dim).to_u64()
+    let conv_bytes = n_lin * (cfg.linear_conv_kernel_dim.to_u64() - 1) * conv_dim * 4
+    let scratch = compute_scratch_layout(cfg)
+    let runtime_bytes = kv_bytes + delta_bytes + conv_bytes + scratch.total_bytes
+
+    let max_ws = qwen_blood.metal_ffi.MetalC.recommended_max_bytes()
+    // Reserve ~5.8 GB for clean file-backed mmap weights + OS headroom; fail if runtime state exceeds safe share of max_ws
+    let safe_runtime_cap: u64 = if max_ws > 6_500_000_000 { max_ws - 6_500_000_000 } else { 1_073_741_824 }
+    if max_ws > 0 && runtime_bytes > safe_runtime_cap {
+        fail model_err("requested --ctx-size $max_ctx requires ${runtime_bytes / 1_048_576} MB runtime state, exceeding safe headroom (${safe_runtime_cap / 1_048_576} MB of ${max_ws / 1_048_576} MB working set)")
+    }
+    (runtime_bytes, max_ws)
+}
+
+/// Resets KV cache and DeltaNet recurrent/conv states for a fresh conversation (zero allocations).
+pub fn QwenModel.reset_state(mut m: QwenModel) needs { qwen_blood.metal_ffi.MetalC } {
+    m.pos = 0
+    let n_lin = m.cfg.count_linear_layers().to_u64()
+    if n_lin > 0 {
+        qwen_blood.metal_ffi.MetalC.zero_buf(m.delta_state_buf, 0, n_lin * m.delta_state_layer_bytes)
+        qwen_blood.metal_ffi.MetalC.zero_buf(m.conv_state_buf, 0, n_lin * m.conv_state_layer_bytes)
+    }
+}
+
+/// Releases all Metal buffers and unmaps all safetensors shards.
+pub fn QwenModel.destroy(m: QwenModel) needs { qwen_blood.metal_ffi.MetalC } {
+    qwen_blood.metal_ffi.MetalC.release_buf(m.scratch_buf)
+    qwen_blood.metal_ffi.MetalC.release_buf(m.delta_state_buf)
+    qwen_blood.metal_ffi.MetalC.release_buf(m.conv_state_buf)
+    qwen_blood.metal_ffi.MetalC.release_buf(m.k_cache_buf)
+    qwen_blood.metal_ffi.MetalC.release_buf(m.v_cache_buf)
+    for i in 0u64..m.shard_handles.len() {
+        qwen_blood.metal_ffi.MetalC.release_buf(m.shard_handles[i])
+    }
+}

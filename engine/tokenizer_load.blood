@@ -1,0 +1,248 @@
+namespace qwen_blood.tokenizer
+
+pub struct TokenizerError {
+    pub message: str
+}
+
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+}
+
+pub struct SpecialToken {
+    pub content: str
+    pub id: u32
+}
+
+pub struct Tokenizer {
+    pub vocab: Map<str, u32>
+    pub id_to_piece: Vec<str>
+    pub merges: Map<str, u32>
+    pub specials: Vec<SpecialToken>
+    pub special_map: Map<str, u32>
+    pub special_id_set: Set<u32>
+    pub byte_encoder: Vec<str>
+    pub byte_decoder: Map<u32, u8>
+    pub eos_id: u32
+    pub im_end_id: u32
+    pub im_start_id: u32
+}
+
+priv fn tok_err(msg: str) -> TokenizerError {
+    TokenizerError { message: msg.clone() }
+}
+
+priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn cp_to_str(cp: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    push_utf8_cp(mut b, cp)
+    b.to_str() ?? ""
+}
+
+priv fn is_direct_gpt2_byte(b: u32) -> bool {
+    (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+}
+
+priv fn build_byte_tables() -> (Vec<str>, Map<u32, u8>) {
+    let enc: Vec<str> = Vec.with_capacity(256)
+    let dec: Map<u32, u8> = Map.new()
+    let extra: u32 = 0
+    for i in 0u32..256u32 {
+        let cp: u32 = if is_direct_gpt2_byte(i) {
+            i
+        } else {
+            let v = 256 + extra
+            extra += 1
+            v
+        }
+        enc.push(cp_to_str(cp))
+        dec.insert(cp, i.to_u8())
+    }
+    (enc, dec)
+}
+
+priv fn pair_key(a: str, b: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(a.len() + b.len() + 1)
+    buf.push_str(a)
+    buf.push_byte(0)
+    buf.push_str(b)
+    buf.to_str() ?? ""
+}
+
+/// Parses a HuggingFace `tokenizer.json` byte slice into a native BPE `Tokenizer`.
+pub fn parse_tokenizer_json(bytes: [u8]) -> Tokenizer fails { TokenizerError } {
+    let root = std.json.Cursor.new(bytes)
+    let (byte_encoder, byte_decoder) = build_byte_tables()
+
+    let vocab: Map<str, u32> = Map.new()
+    let max_id: u32 = 0
+
+    let model_c = root.field("model") catch {
+        std.json.Bad { .. } => fail tok_err("missing model object in tokenizer.json")
+    }
+    let vocab_c = model_c.field("vocab") catch {
+        std.json.Bad { .. } => fail tok_err("missing model.vocab in tokenizer.json")
+    }
+    let vc = vocab_c
+    while (vc.next_field() catch {
+        std.json.Bad { .. } => fail tok_err("malformed model.vocab entry")
+    }) is .Some(field) {
+        let piece = field.key_str() catch {
+            std.json.Bad { .. } => fail tok_err("invalid JSON escape in vocab key")
+        }
+        let id_u64 = field.value.as_u64() catch {
+            std.json.Bad { .. } => fail tok_err("vocab id must be u64")
+        }
+        let id = id_u64.to_u32()
+        if id > max_id { max_id = id }
+        vocab.insert(move piece, id)
+    }
+
+    // Parse added_tokens (special tokens)
+    let specials: Vec<SpecialToken> = []
+    let special_map: Map<str, u32> = Map.new()
+    let special_id_set: Set<u32> = Set.new()
+
+    let added_opt = root.opt_field("added_tokens") catch {
+        std.json.Bad { .. } => fail tok_err("invalid added_tokens in tokenizer.json")
+    }
+    if added_opt is .Some(arr) {
+        let ac = arr
+        while (ac.next_elem() catch {
+            std.json.Bad { .. } => fail tok_err("invalid entry in added_tokens")
+        }) is .Some(item) {
+            let id_c = item.field("id") catch {
+                std.json.Bad { .. } => fail tok_err("added_token missing id")
+            }
+            let id = (id_c.as_u64() catch {
+                std.json.Bad { .. } => fail tok_err("added_token id must be u64")
+            }).to_u32()
+            let content_c = item.field("content") catch {
+                std.json.Bad { .. } => fail tok_err("added_token missing content")
+            }
+            let content = content_c.as_str() catch {
+                std.json.Bad { .. } => fail tok_err("added_token content must be string")
+            }
+            let is_special = item.bool_or("special", true) catch {
+                std.json.Bad { .. } => true
+            }
+            if id > max_id { max_id = id }
+            if !vocab.contains(content) {
+                vocab.insert(content.clone(), id)
+            }
+            if is_special || content.starts_with("<|") || content == "<think>" || content == "</think>" {
+                special_map.insert(content.clone(), id)
+                let _ = special_id_set.insert(id)
+                specials.push(SpecialToken { content: move content, id })
+            }
+        }
+    }
+
+    // Sort specials longest-first so `<|im_start|>` matches before shorter prefixes
+    specials.sort_by { a, b => b.content.len().cmp(a.content.len()) }
+
+    // Build dense id_to_piece table
+    let table_len = max_id.to_u64() + 1
+    let id_to_piece: Vec<str> = Vec.with_capacity(table_len)
+    for _ in 0u64..table_len {
+        id_to_piece.push("")
+    }
+    vocab.for_each { k, v =>
+        let idx = v.to_u64()
+        if idx < id_to_piece.len() {
+            id_to_piece[idx] = k.clone()
+        }
+    }
+
+    // Parse merges (supports both `"a b"` string and `["a", "b"]` 2-element array)
+    let merges: Map<str, u32> = Map.new()
+    let merges_opt = model_c.opt_field("merges") catch {
+        std.json.Bad { .. } => fail tok_err("invalid model.merges")
+    }
+    if merges_opt is .Some(m_arr) {
+        let mc = m_arr
+        let rank: u32 = 0
+        while (mc.next_elem() catch {
+            std.json.Bad { .. } => fail tok_err("invalid merge entry")
+        }) is .Some(elem) {
+            let k = elem.kind() catch {
+                std.json.Bad { .. } => fail tok_err("bad merge element kind")
+            }
+            if k is std.json.Kind.Str {
+                let s = elem.as_str() catch {
+                    std.json.Bad { .. } => fail tok_err("invalid merge string")
+                }
+                let sp = s.find(" ") catch {
+                    NotFound { .. } => fail tok_err("merge string missing space: $s")
+                }
+                let sb: [u8] = s
+                let kb = std.bytes.Bytes.with_capacity(sb.len())
+                kb.push_bytes(sb[0..sp])
+                kb.push_byte(0)
+                kb.push_bytes(sb[(sp + 1)..])
+                let key = kb.to_str() ?? ""
+                merges.insert(move key, rank)
+            } else if k is std.json.Kind.Array {
+                let ec = elem
+                let .Some(c0) = (ec.next_elem() catch {
+                    std.json.Bad { .. } => fail tok_err("bad merge[0]")
+                }) else { fail tok_err("empty merge array") }
+                let left = c0.as_str() catch {
+                    std.json.Bad { .. } => fail tok_err("merge[0] not str")
+                }
+                let .Some(c1) = (ec.next_elem() catch {
+                    std.json.Bad { .. } => fail tok_err("bad merge[1]")
+                }) else { fail tok_err("short merge array") }
+                let right = c1.as_str() catch {
+                    std.json.Bad { .. } => fail tok_err("merge[1] not str")
+                }
+                let key = pair_key(left, right)
+                merges.insert(move key, rank)
+            }
+            rank += 1
+        }
+    }
+
+    let im_end_id = special_map.get("<|im_end|>") catch { NotFound { .. } => 248_046 }
+    let im_start_id = special_map.get("<|im_start|>") catch { NotFound { .. } => 248_045 }
+    let eos_id = special_map.get("<|endoftext|>") catch { NotFound { .. } => im_end_id }
+
+    Tokenizer {
+        vocab,
+        id_to_piece,
+        merges,
+        specials,
+        special_map,
+        special_id_set,
+        byte_encoder,
+        byte_decoder,
+        eos_id,
+        im_end_id,
+        im_start_id,
+    }
+}
+
+pub fn load_tokenizer(model_dir: str) -> Tokenizer needs { std.sys.Fs } fails { TokenizerError } {
+    let path = std.path.join(model_dir, "tokenizer.json")
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail tok_err("failed to read $path")
+    }
+    parse_tokenizer_json(raw)?
+}

@@ -35,7 +35,7 @@ Package {
             "qb_http_close",
         ]
         macos: Link {
-            c_sources: ["csrc/metal_bridge.m", "csrc/http_posix.c"]
+            c_sources: ["csrc/metal_core.m", "csrc/metal_ops.m", "csrc/http_posix.c"]
             c_flags: ["-fobjc-arc", "-O3"]
             frameworks: ["Metal", "Foundation"]
         }
