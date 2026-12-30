@@ -24,41 +24,47 @@ def swap_used_mb() -> float:
     return float(m.group(1).replace(",", "."))
 
 
-def bench_qwen_blood(binary: str, model_dir: str, prompt: str, max_tokens: int, ctx_size: int) -> dict[str, float]:
+def timed_run(command: list[str], metric_prefix: str) -> tuple[int, int]:
     swap0 = swap_used_mb()
-    t0 = time.perf_counter()
-    proc = subprocess.run(
-        [
-            binary,
-            "--model", model_dir,
-            "--prompt", prompt,
-            "--max-tokens", str(max_tokens),
-            "--ctx-size", str(ctx_size),
-            "--temp", "0.0",
-            "--bench",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    wall_s = time.perf_counter() - t0
-    swap1 = swap_used_mb()
-    bench_line = ""
-    for line in proc.stderr.splitlines():
-        if line.startswith("[bench]"):
-            bench_line = line
-    print(f"[qwen-blood] {bench_line} (wall={wall_s:.2f}s, sysctl_swap_delta={max(0.0, swap1 - swap0):.1f}MB)")
-    return {"wall_s": wall_s, "swap_delta_mb": max(0.0, swap1 - swap0)}
+    start = time.perf_counter()
+    first = None
+    metrics = ""
+    diagnostics = []
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+        for raw in proc.stderr:
+            if raw == b"[first-token]\n":
+                first = time.perf_counter()
+                continue
+            line = raw.decode(errors="replace").rstrip()
+            if line.startswith(metric_prefix):
+                metrics = line
+            else:
+                diagnostics.append(line)
+        if proc.wait():
+            raise RuntimeError("\n".join(diagnostics) or f"{command[0]} exited {proc.returncode}")
+    wall = time.perf_counter() - start
+    counts = re.search(r"pp=(\d+)tok.*tg=(\d+)steps", metrics)
+    if first is None or counts is None or not re.search(r"peak_phys=[1-9]\d*MB", metrics):
+        raise RuntimeError(f"Incomplete benchmark from {command[0]}: {metrics}")
+    swap_delta = max(0.0, swap_used_mb() - swap0)
+    print(f"{metrics} cold_ttft={(first-start)*1000:.1f}ms wall={wall:.2f}s swap_delta={swap_delta:.1f}MB")
+    return int(counts[1]), int(counts[2])
 
 
-def bench_mlx_lm(python_bin: str, model_dir: str, prompt: str, max_tokens: int) -> dict[str, float]:
-    swap0 = swap_used_mb()
+def bench_qwen_blood(binary: str, model_dir: str, prompt: str, max_tokens: int, ctx_size: int) -> tuple[int, int]:
+    return timed_run([
+        binary, "--model", model_dir, "--prompt", prompt, "--max-tokens", str(max_tokens),
+        "--ctx-size", str(ctx_size), "--temp", "0.0", "--bench",
+    ], "[bench]")
+
+
+def bench_mlx_lm(python_bin: str, model_dir: str, prompt: str, max_tokens: int, ctx_size: int) -> tuple[int, int]:
     code = f"""
-import ctypes, time, mlx.core as mx
+import ctypes, sys, time, mlx.core as mx
 from mlx_lm import load
 from mlx_lm.generate import generate_step
 
-# Query exact macOS phys_footprint via task_info(TASK_VM_INFO) — identical metric to qwen-blood!
+# Prefix of the macOS task_vm_info structure through the lifetime footprint peak.
 class TaskVmInfo(ctypes.Structure):
     _fields_ = [
         ("virtual_size", ctypes.c_uint64),
@@ -88,10 +94,13 @@ class TaskVmInfo(ctypes.Structure):
 
 def phys_footprint_mb():
     libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-    info = TaskVmInfo()
-    count = ctypes.c_uint32(ctypes.sizeof(info) // 4)
-    kr = libc.task_info(libc.mach_task_self(), 22, ctypes.byref(info), ctypes.byref(count))
-    return (info.phys_footprint / (1024 * 1024)) if kr == 0 else 0.0
+    # Request a complete revision so the kernel includes the ledger fields.
+    storage = (ctypes.c_uint32 * 1024)()
+    count = ctypes.c_uint32(len(storage))
+    kr = libc.task_info(libc.mach_task_self(), 22, storage, ctypes.byref(count))
+    if kr or count.value * 4 < ctypes.sizeof(TaskVmInfo):
+        raise RuntimeError("task_info did not return the lifetime physical footprint")
+    return TaskVmInfo.from_buffer(storage).ledger_phys_footprint_peak / (1024 * 1024)
 
 t0 = time.perf_counter()
 model, tokenizer = load({model_dir!r})
@@ -99,14 +108,19 @@ t_load = time.perf_counter()
 msgs = [{{"role": "user", "content": {prompt!r}}}]
 text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
 prompt_ids = mx.array(tokenizer.encode(text))
+if len(prompt_ids) > {ctx_size}:
+    raise ValueError("prompt exceeds context")
+limit = min({max_tokens}, {ctx_size} - len(prompt_ids) + 1)
 t_pp_start = time.perf_counter()
 t_first = None
 n_gen = 0
-for tok, _ in generate_step(prompt_ids, model, max_tokens={max_tokens}):
+for tok, _ in generate_step(prompt_ids, model, max_tokens=limit):
+    token_id = int(tok)
     if t_first is None:
         t_first = time.perf_counter()
+        print("[first-token]", file=sys.stderr, flush=True)
     n_gen += 1
-    if int(tok) in tokenizer.eos_token_ids:
+    if token_id in tokenizer.eos_token_ids:
         break
 t_end = time.perf_counter()
 pp_s = max(1e-6, (t_first or t_end) - t_pp_start)
@@ -114,16 +128,9 @@ decode_steps = max(0, n_gen - 1)
 tg_s = max(1e-6, t_end - (t_first or t_load))
 tg_tok_s = decode_steps / tg_s
 bw_gbs = tg_tok_s * 5.45
-print(f"[mlx-lm] load={{(t_load-t0)*1000:.0f}}ms ttft={{((t_first or t_end)-t0)*1000:.0f}}ms pp={{len(prompt_ids)}}tok({{pp_s*1000:.0f}}ms, {{len(prompt_ids)/pp_s:.1f}} tok/s) tg={{decode_steps}}steps/{{n_gen}}tok({{tg_s*1000:.0f}}ms, {{tg_tok_s:.1f}} tok/s, ~{{bw_gbs:.1f}} GB/s = {{bw_gbs:.0f}}% of 100 GB/s M3 roofline) phys={{phys_footprint_mb():.0f}}MB")
+print(f"[mlx-lm] load={{(t_load-t0)*1000:.0f}}ms pp={{len(prompt_ids)}}tok({{pp_s*1000:.0f}}ms, {{len(prompt_ids)/pp_s:.1f}} tok/s) tg={{decode_steps}}steps/{{n_gen}}tok({{tg_s*1000:.0f}}ms, {{tg_tok_s:.1f}} tok/s, ~{{bw_gbs:.1f}} GB/s = {{bw_gbs:.0f}}% of 100 GB/s M3 roofline) peak_phys={{phys_footprint_mb():.0f}}MB", file=sys.stderr)
 """
-    t0 = time.perf_counter()
-    proc = subprocess.run([python_bin, "-c", code], capture_output=True, text=True, check=True)
-    wall_s = time.perf_counter() - t0
-    swap1 = swap_used_mb()
-    for line in proc.stdout.splitlines():
-        if line.startswith("[mlx-lm]"):
-            print(f"{line} (wall={wall_s:.2f}s, sysctl_swap_delta={max(0.0, swap1 - swap0):.1f}MB)")
-    return {"wall_s": wall_s, "swap_delta_mb": max(0.0, swap1 - swap0)}
+    return timed_run([python_bin, "-c", code], "[mlx-lm]")
 
 
 def main() -> int:
@@ -137,8 +144,12 @@ def main() -> int:
     args = ap.parse_args()
 
     print("=== Apple M3 Roofline Benchmark (100 GB/s ceiling; ~5.8 GB Qwen3.5-9B 4-bit => ~17.2 tok/s hard limit) ===")
-    bench_qwen_blood(args.binary, args.model, args.prompt, args.max_tokens, args.ctx_size)
-    bench_mlx_lm(args.python, args.model, args.prompt, args.max_tokens)
+    if args.max_tokens < 1 or args.ctx_size < 1:
+        ap.error("both token and context limits must be positive")
+    qb = bench_qwen_blood(args.binary, args.model, args.prompt, args.max_tokens, args.ctx_size)
+    mlx = bench_mlx_lm(args.python, args.model, args.prompt, args.max_tokens, args.ctx_size)
+    if qb != mlx:
+        raise SystemExit(f"Incomparable workloads (prompt tokens, decode steps): Blood {qb}, MLX {mlx}")
     return 0
 
 

@@ -171,12 +171,12 @@ uint64_t qb_sys_total_ram(void) {
     return 0;
 }
 
-uint64_t qb_sys_phys_footprint(void) {
+uint64_t qb_sys_peak_phys_footprint(void) {
     task_vm_info_data_t vm_info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count);
-    if (kr == KERN_SUCCESS) {
-        return (uint64_t)vm_info.phys_footprint;
+    if (kr == KERN_SUCCESS && count >= TASK_VM_INFO_REV3_COUNT) {
+        return (uint64_t)vm_info.ledger_phys_footprint_peak;
     }
     return 0;
 }
@@ -324,17 +324,18 @@ int32_t qb_metal_begin_graph(void) {
     return 0;
 }
 
-uint64_t qb_metal_end_graph_sync(void) {
-    if (!g_cmd || !g_enc) return 0;
+int64_t qb_metal_end_graph_sync(void) {
+    if (!g_cmd || !g_enc) return -1;
     [g_enc endEncoding];
     g_enc = nil;
     id<MTLCommandBuffer> cmd = g_cmd;
     g_cmd = nil;
     [cmd commit];
     [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) return -2;
     double dt = [cmd GPUEndTime] - [cmd GPUStartTime];
     if (dt < 0.0) return 0;
-    return (uint64_t)(dt * 1e9);
+    return (int64_t)(dt * 1e9);
 }
 
 // ============================================================================

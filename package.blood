@@ -8,7 +8,7 @@ Package {
             "qb_metal_shutdown",
             "qb_metal_recommended_max_bytes",
             "qb_sys_total_ram",
-            "qb_sys_phys_footprint",
+            "qb_sys_peak_phys_footprint",
             "qb_sys_swap_used_bytes",
             "qb_metal_mmap_shard",
             "qb_metal_alloc_buf",

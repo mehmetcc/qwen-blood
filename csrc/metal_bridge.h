@@ -11,7 +11,7 @@ void    qb_metal_shutdown(void);
 // Memory & Swap Telemetry (macOS M3 16 GB SSD-health guard)
 uint64_t qb_metal_recommended_max_bytes(void);
 uint64_t qb_sys_total_ram(void);
-uint64_t qb_sys_phys_footprint(void);
+uint64_t qb_sys_peak_phys_footprint(void);
 uint64_t qb_sys_swap_used_bytes(void);
 
 // Zero-copy mmap + Metal Buffer Management (handle 0 = invalid)
@@ -25,7 +25,7 @@ int32_t  qb_metal_read_buf(uint32_t handle, uint64_t offset, void* dst, uint64_t
 
 // Static Single-Command-Buffer Graph Execution
 int32_t  qb_metal_begin_graph(void);
-uint64_t qb_metal_end_graph_sync(void); // returns GPU elapsed ns
+int64_t qb_metal_end_graph_sync(void); // GPU elapsed ns on success, negative on failure
 
 // Encoded Compute Ops (all execute inside active command buffer)
 int32_t qb_op_embed_q4(

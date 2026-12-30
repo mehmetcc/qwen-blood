@@ -33,3 +33,22 @@ test "top_k=1 and tight top_p restrict sampling and stay zero-alloc" {
     let st_p = SamplerState.new(cfg_p, 5)
     assert run_zero_alloc_sample(mut st_p, logits) == 2
 }
+
+test "nucleus spans the vocabulary and uses retained top-k mass" {
+    let logits: Vec<f32> = []
+    for _ in 0u64..1024u64 { logits.push(0.0) }
+    let full = SamplerConfig { temperature: 1.0, top_k: 0, top_p: 0.9, seed: 42 }
+    let st = SamplerState.new(full, 1024)
+    let reached = false
+    for _ in 0u64..16u64 {
+        let id = run_zero_alloc_sample(mut st, logits)
+        assert id < 922
+        if id >= 256 { reached = true }
+    }
+    assert reached
+
+    let clipped = SamplerConfig { temperature: 1.0, top_k: 2, top_p: 0.5, seed: 42 }
+    let pair = SamplerState.new(clipped, 4)
+    let weights: [f32; 4] = [0.4, 0.3, 0.2, 0.1]
+    for _ in 0u64..16u64 { assert run_zero_alloc_sample(mut pair, weights) == 0 }
+}

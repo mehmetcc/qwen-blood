@@ -134,8 +134,10 @@ priv fn run_cli() -> u8 needs {
     }
     let t_first_tok = std.sys.Clock.now()
 
+    if opts.bench { std.sys.Stdio.eprintln("[first-token]") }
+
     // Decode (streaming to stdout; avoid extra wasted step on final token)
-    let gen_ids: Vec<u32> = Vec.with_capacity(opts.max_tokens.to_u64())
+    let gen_ids: Vec<u32> = Vec.with_capacity(std.num.min(opts.max_tokens.to_u64(), (model.max_ctx - model.pos).to_u64() + 1))
     let stream_buf = std.bytes.Bytes.with_capacity(64)
     let total_gpu_ns: u64 = 0
     let decode_steps: u64 = 0
@@ -197,15 +199,15 @@ priv fn run_cli() -> u8 needs {
         let pp_tok_s_x10 = if pp_ns > 0 { (prompt_ids.len() * 10_000_000_000) / pp_ns } else { 0 }
         let tg_ns = t_tg_end - t_tg_start
         let tg_ms = tg_ns / 1_000_000
-        let footprint_mb = qwen_blood.metal_ffi.MetalC.phys_footprint() / 1_048_576
+        let footprint_mb = qwen_blood.metal_ffi.MetalC.peak_phys_footprint() / 1_048_576
         let swap_after = qwen_blood.metal_ffi.MetalC.swap_used_bytes()
         let swap_delta_mb = if swap_after > swap_before { (swap_after - swap_before) / 1_048_576 } else { 0 }
         let tg_tok_s_x10 = if tg_ns > 0 { (decode_steps * 10_000_000_000) / tg_ns } else { 0 }
         // Effective bandwidth assuming ~5.45 GB active text weights per decode token on 100 GB/s M3 roofline
-        let bw_gbs_x10 = (tg_tok_s_x10 * 545) / 1000
+        let bw_gbs_x10 = (tg_tok_s_x10 * 545) / 100
         let gpu_ms = total_gpu_ns / 1_000_000
 
-        std.sys.Stdio.eprintln("[bench] load=${load_ms}ms ttft=${ttft_ms}ms pp=${prompt_ids.len()}tok(${pp_ms}ms, ${pp_tok_s_x10 / 10}.${pp_tok_s_x10 % 10} tok/s) tg=${decode_steps}steps/${gen_ids.len()}tok(${tg_ms}ms, gpu=${gpu_ms}ms, ${tg_tok_s_x10 / 10}.${tg_tok_s_x10 % 10} tok/s, ~${bw_gbs_x10 / 10}.${bw_gbs_x10 % 10} GB/s = ${bw_gbs_x10 / 10}% of 100 GB/s M3 roofline) phys=${footprint_mb}MB swap_delta=${swap_delta_mb}MB")
+        std.sys.Stdio.eprintln("[bench] load=${load_ms}ms in_process_ttft=${ttft_ms}ms pp=${prompt_ids.len()}tok(${pp_ms}ms, ${pp_tok_s_x10 / 10}.${pp_tok_s_x10 % 10} tok/s) tg=${decode_steps}steps/${gen_ids.len()}tok(${tg_ms}ms, gpu=${gpu_ms}ms, ${tg_tok_s_x10 / 10}.${tg_tok_s_x10 % 10} tok/s, ~${bw_gbs_x10 / 10}.${bw_gbs_x10 % 10} GB/s = ${bw_gbs_x10 / 10}% of 100 GB/s M3 roofline) peak_phys=${footprint_mb}MB swap_delta=${swap_delta_mb}MB")
     }
     0
 }
@@ -218,4 +220,13 @@ test "cli parser handles flags cleanly" {
     assert parsed.max_tokens == 64
     assert parsed.enable_thinking
     assert parsed.bench
+}
+
+test "CLI rejects integer narrowing and non-finite temperature" {
+    for flag in ["--ctx-size", "--max-tokens"] {
+        let args: Vec<str> = [flag.clone(), "4294967297"]
+        assert !qwen_blood.cli.parse_args(args).parse_error.is_empty()
+    }
+    let args: Vec<str> = ["--temp", "1e100"]
+    assert !qwen_blood.cli.parse_args(args).parse_error.is_empty()
 }

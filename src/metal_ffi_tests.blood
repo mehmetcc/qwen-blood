@@ -22,7 +22,7 @@ test "Metal init, telemetry, and Q4 affine GEMV parity on M3 GPU" {
     init_metal("csrc/shaders.metal")?
     assert MetalC.total_ram() > 0
     assert MetalC.recommended_max_bytes() > 0
-    assert MetalC.phys_footprint() > 0
+    assert MetalC.peak_phys_footprint() > 0
 
     // Test 8 output rows x 64 input features (1 group of 64)
     let out_features: u32 = 8
@@ -69,7 +69,7 @@ test "Metal init, telemetry, and Q4 affine GEMV parity on M3 GPU" {
 
     assert MetalC.begin_graph() == 0
     assert MetalC.op_gemv_q4(hw, 0, hs, 0, hb, 0, hx, 0, ho, 0, out_features, in_features, 64, 2, 0) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.end_graph_sync() >= 0
 
     let gpu_out: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     read_f32(ho, 0, mut gpu_out.items.slice_mut(0, 8))?
@@ -145,7 +145,7 @@ test "Gated DeltaNet fused GPU step vs fp32 reference" {
         h_conv, 0, h_z, 0, h_a, 0, h_b, 0, h_alog, 0, h_dt, 0, h_nw, 0, h_state, 0, h_out, 0,
         nk, nv, dk, dv, 1.0e-6, 0, 0, 0
     ) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.end_graph_sync() >= 0
 
     let gpu_out: Vec<f32> = Vec.with_capacity(256)
     for _ in 0u64..256u64 { gpu_out.push(0.0) }
@@ -193,7 +193,7 @@ test "Gated DeltaNet fused GPU step vs fp32 reference" {
         h_conv, 0, h_z, 0, h_a, 0, h_b, 0, h_alog, 0, h_dt, 0, h_nw, 0, h_state, 0, h_out, 0,
         nk, nv, dk, dv, 1.0e-6, 0, 0, 0
     ) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.end_graph_sync() >= 0
     read_f32(h_out, 0, mut gpu_out.items.slice_mut(0, 256))?
 
     // CPU fp32 reference for step 1:
@@ -246,7 +246,7 @@ test "GPU rmsnorm, swiglu, deltanet_conv, and full attention RoPE + GQA parity" 
 
     assert MetalC.begin_graph() == 0
     assert MetalC.op_rmsnorm(hx, 0, hw, 0, ho, 0, 4, 1.0e-6, 0, 0) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.end_graph_sync() >= 0
     let norm_out: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
     read_f32(ho, 0, mut norm_out.items.slice_mut(0, 4))?
     let inv_rms = 1.0 / std.f32.sqrt((1.0 + 4.0 + 9.0 + 16.0) / 4.0 + 1.0e-6)
@@ -256,7 +256,7 @@ test "GPU rmsnorm, swiglu, deltanet_conv, and full attention RoPE + GQA parity" 
 
     assert MetalC.begin_graph() == 0
     assert MetalC.op_swiglu(hx, 0, hw, 0, ho, 0, 4) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.end_graph_sync() >= 0
     let sw_out: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
     read_f32(ho, 0, mut sw_out.items.slice_mut(0, 4))?
     for i in 0u64..4u64 {
@@ -284,7 +284,7 @@ test "GPU rmsnorm, swiglu, deltanet_conv, and full attention RoPE + GQA parity" 
     assert MetalC.begin_graph() == 0
     assert MetalC.op_deltanet_conv(h_qkv, 0, h_cst, 0, h_cw, 0, h_co, 0, 4, 4, 0) == 0
     assert MetalC.op_deltanet_conv(h_qkv, 0, h_cst, 0, h_cw, 0, h_co, 0, 4, 4, 0) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.end_graph_sync() >= 0
     let co_out: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
     read_f32(h_co, 0, mut co_out.items.slice_mut(0, 4))?
     // After 2 steps with same qkv0 from zero state: tap2=qkv0, tap3=qkv0
@@ -294,16 +294,16 @@ test "GPU rmsnorm, swiglu, deltanet_conv, and full attention RoPE + GQA parity" 
     // 3. Full attention prep (q_norm/k_norm + partial RoPE at pos=0 and pos=1) + GQA decode + sigmoid gate
     //    Use DISTINCT k_0 != k_1 and v_0 != v_1 so softmax weights and RoPE rotation are genuinely verified!
     let hd: u32 = 8
-    let h_qp = alloc_buf((2 * hd).to_u64() * 4)?
-    let h_kp = alloc_buf(hd.to_u64() * 4)?
-    let h_vp = alloc_buf(hd.to_u64() * 4)?
+    let h_qp = alloc_buf(4 * (2 * hd).to_u64() * 4)?
+    let h_kp = alloc_buf(2 * hd.to_u64() * 4)?
+    let h_vp = alloc_buf(2 * hd.to_u64() * 4)?
     let h_qn = alloc_buf(hd.to_u64() * 4)?
     let h_kn = alloc_buf(hd.to_u64() * 4)?
-    let h_qo = alloc_buf(hd.to_u64() * 4)?
-    let h_go = alloc_buf(hd.to_u64() * 4)?
-    let h_kc = alloc_buf(4 * hd.to_u64() * 2)?
-    let h_vc = alloc_buf(4 * hd.to_u64() * 2)?
-    let h_ao = alloc_buf(hd.to_u64() * 4)?
+    let h_qo = alloc_buf(4 * hd.to_u64() * 4)?
+    let h_go = alloc_buf(4 * hd.to_u64() * 4)?
+    let h_kc = alloc_buf(2 * 4 * hd.to_u64() * 2)?
+    let h_vc = alloc_buf(2 * 4 * hd.to_u64() * 2)?
+    let h_ao = alloc_buf(4 * hd.to_u64() * 4)?
     defer MetalC.release_buf(h_qp)
     defer MetalC.release_buf(h_kp)
     defer MetalC.release_buf(h_vp)
@@ -325,27 +325,30 @@ test "GPU rmsnorm, swiglu, deltanet_conv, and full attention RoPE + GQA parity" 
     let k1_v: Vec<f32> = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]
     let v0_v: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
     let v1_v: Vec<f32> = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
-    write_f32(h_qp, 0, qp_v)?
+    for h in 0u64..4u64 { write_f32(h_qp, h * 64, qp_v)? }
     write_f32(h_qn, 0, ones8)?
     write_f32(h_kn, 0, ones8)?
 
     // Step pos=0
     write_f32(h_kp, 0, k0_v)?
     write_f32(h_vp, 0, v0_v)?
+    write_f32(h_kp, 32, k1_v)?
+    write_f32(h_vp, 32, ones8)?
     assert MetalC.begin_graph() == 0
-    assert MetalC.op_attn_prep(h_qp, 0, h_kp, 0, h_vp, 0, h_qn, 0, h_kn, 0, h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, 1, 1, hd, 4, 0, 4, 10_000_000.0, 1.0e-6, 0, 0) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.op_attn_prep(h_qp, 0, h_kp, 0, h_vp, 0, h_qn, 0, h_kn, 0, h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, 4, 2, hd, 4, 0, 4, 10_000_000.0, 1.0e-6, 0, 0) == 0
+    assert MetalC.end_graph_sync() >= 0
 
     // Step pos=1 + GQA decode
     write_f32(h_kp, 0, k1_v)?
     write_f32(h_vp, 0, v1_v)?
+    write_f32(h_kp, 32, k0_v)?
+    write_f32(h_vp, 32, ones8)?
     assert MetalC.begin_graph() == 0
-    assert MetalC.op_attn_prep(h_qp, 0, h_kp, 0, h_vp, 0, h_qn, 0, h_kn, 0, h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, 1, 1, hd, 4, 1, 4, 10_000_000.0, 1.0e-6, 0, 0) == 0
-    assert MetalC.op_gqa_decode(h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, h_ao, 0, 1, 1, hd, 2, 4, 1.0 / std.f32.sqrt(8.0)) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.op_attn_prep(h_qp, 0, h_kp, 0, h_vp, 0, h_qn, 0, h_kn, 0, h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, 4, 2, hd, 4, 1, 4, 10_000_000.0, 1.0e-6, 0, 0) == 0
+    assert MetalC.op_gqa_decode(h_qo, 0, h_go, 0, h_kc, 0, h_vc, 0, h_ao, 0, 4, 2, hd, 2, 4, 1.0 / std.f32.sqrt(8.0)) == 0
+    assert MetalC.end_graph_sync() >= 0
 
     let ao_out: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    read_f32(h_ao, 0, mut ao_out.items.slice_mut(0, 8))?
 
     // Exact CPU fp32 reference:
     // RMSNorm scale for [1,0,0,0,+-1,0,0,0] over hd=8: mean_sq = 2/8 = 0.25 => inv_rms = 2.0 (values become +-2.0)
@@ -361,10 +364,12 @@ test "GPU rmsnorm, swiglu, deltanet_conv, and full attention RoPE + GQA parity" 
     let e1 = std.f32.exp(s1 - m_max)
     let w0 = e0 / (e0 + e1)
     let w1 = e1 / (e0 + e1)
-    for i in 0u64..8u64 {
-        let g_val = qp_v[8 + i]
-        let expected = (w0 * v0_v[i] + w1 * v1_v[i]) * sigmoid_ref(g_val)
-        assert abs_f32(ao_out[i] - expected) < 2.0e-2
+    for head in 0u64..4u64 {
+        read_f32(h_ao, head * 32, mut ao_out.items.slice_mut(0, 8))?
+        for i in 0u64..8u64 {
+            let value = if head < 2 { w0 * v0_v[i] + w1 * v1_v[i] } else { 1.0 }
+            assert abs_f32(ao_out[i] - value * sigmoid_ref(qp_v[8 + i])) < 2.0e-2
+        }
     }
     }
 }
@@ -401,7 +406,7 @@ test "GPU embed_q4_affine and rmsnorm BF16/F16 with add_one=1 parity" {
 
     assert MetalC.begin_graph() == 0
     assert MetalC.op_embed_q4(hw, 0, hs, 0, hb, 0, ho, 0, 1, 64, 64, 2) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.end_graph_sync() >= 0
     let emb: Vec<f32> = Vec.with_capacity(64)
     for _ in 0u64..64u64 { emb.push(0.0) }
     read_f32(ho, 0, mut emb.items.slice_mut(0, 64))?
@@ -428,7 +433,7 @@ test "GPU embed_q4_affine and rmsnorm BF16/F16 with add_one=1 parity" {
     write_u8(hnw, 0, bf16_w)?
     assert MetalC.begin_graph() == 0
     assert MetalC.op_rmsnorm(hx, 0, hnw, 0, hno, 0, 4, 1.0e-6, 2, 1) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.end_graph_sync() >= 0
     let n_out: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
     read_f32(hno, 0, mut n_out.items.slice_mut(0, 4))?
     // x / rms(x) = [1, -1, 1, -1], multiplied by [1.5, 0.5, 1.0, 2.0]
@@ -455,7 +460,7 @@ test "GPU argmax_f32 returns exact winning token (including small vocab < 256)" 
     write_f32(hl, 0, logits)?
     assert MetalC.begin_graph() == 0
     assert MetalC.op_argmax(hl, 0, ho, 0, 1024) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.end_graph_sync() >= 0
     assert read_u32_one(ho, 0)? == 777
 
     // Also test small vocab_size=17 (< 256 threads) with negative logits
@@ -465,7 +470,7 @@ test "GPU argmax_f32 returns exact winning token (including small vocab < 256)" 
     write_f32(hl, 0, small)?
     assert MetalC.begin_graph() == 0
     assert MetalC.op_argmax(hl, 0, ho, 0, 17) == 0
-    let _ = MetalC.end_graph_sync()
+    assert MetalC.end_graph_sync() >= 0
     assert read_u32_one(ho, 0)? == 13
     }
 }

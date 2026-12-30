@@ -13,7 +13,6 @@ pub struct SamplerState {
     pub rng_state: u64
     pub probs: Vec<f32>
     pub cand_idx: Vec<u32>
-    pub cand_prob: Vec<f32>
 }
 
 pub fn SamplerConfig.greedy() -> SamplerConfig {
@@ -27,22 +26,12 @@ pub fn SamplerConfig.greedy() -> SamplerConfig {
 
 pub fn SamplerState.new(cfg: SamplerConfig, vocab_size: u64) -> SamplerState {
     let probs: Vec<f32> = Vec.with_capacity(vocab_size)
-    let cap_k: u64 = if cfg.top_k > 0 && cfg.top_k.to_u64() < vocab_size {
-        cfg.top_k.to_u64()
-    } else if cfg.temperature > 0.0 {
-        if vocab_size < 256 { vocab_size } else { 256 }
-    } else {
-        0
-    }
-    let cand_idx: Vec<u32> = Vec.with_capacity(cap_k)
-    let cand_prob: Vec<f32> = Vec.with_capacity(cap_k)
+    let filtered = (cfg.top_k > 0 && cfg.top_k.to_u64() < vocab_size) || (cfg.top_p > 0.0 && cfg.top_p < 1.0)
+    let cand_idx: Vec<u32> = Vec.with_capacity(if filtered && cfg.temperature > 0.0 { vocab_size } else { 0 })
     if cfg.temperature > 0.0 {
-        for _ in 0u64..vocab_size {
+        for i in 0u64..vocab_size {
             probs.push(0.0)
-        }
-        for _ in 0u64..cap_k {
-            cand_idx.push(0)
-            cand_prob.push(0.0)
+            if filtered { cand_idx.push(i.to_u32()) }
         }
     }
     let init_seed = if cfg.seed == 0 { 0x9E3779B97F4A7C15u64 } else { cfg.seed }
@@ -51,7 +40,6 @@ pub fn SamplerState.new(cfg: SamplerConfig, vocab_size: u64) -> SamplerState {
         rng_state: init_seed,
         probs,
         cand_idx,
-        cand_prob,
     }
 }
 
@@ -79,6 +67,26 @@ priv fn sample_argmax(logits: [f32]) -> u32 {
     best_i
 }
 
+// Break equal-weight ties by token ID so a cutoff is deterministic.
+priv fn precedes(a: u32, b: u32, probs: [f32]) -> bool {
+    let x = probs[a.to_u64()]
+    let y = probs[b.to_u64()]
+    x > y || (x == y && a < b)
+}
+
+priv fn sift_down(mut ids: Vec<u32>, probs: [f32], root: u64, size: u64) {
+    let pos = root
+    let id = ids[pos]
+    while pos * 2 + 1 < size {
+        let child = pos * 2 + 1
+        if child + 1 < size && precedes(ids[child + 1], ids[child], probs) { child += 1 }
+        if !precedes(ids[child], id, probs) { break }
+        ids[pos] = ids[child]
+        pos = child
+    }
+    ids[pos] = id
+}
+
 /// Zero-allocation sampling with temperature, top-k, and top-p (nucleus) filtering.
 pub fn SamplerState.sample(mut st: SamplerState, logits: [f32]) -> u32 {
     if st.cfg.temperature <= 0.0 || logits.len() <= 1 {
@@ -102,55 +110,44 @@ pub fn SamplerState.sample(mut st: SamplerState, logits: [f32]) -> u32 {
         return sample_argmax(logits)
     }
 
-    let use_filter = (st.cfg.top_k > 0 && st.cfg.top_k.to_u64() < n) || (st.cfg.top_p > 0.0 && st.cfg.top_p < 1.0)
-    if use_filter && !st.cand_idx.is_empty() {
-        // Maintain top-K candidates in descending probability order using insertion (zero heap allocs)
-        let k_lim = st.cand_idx.len()
-        let count: u64 = 0
-        for i in 0u64..n {
-            let p = st.probs[i] / sum_p
-            if count < k_lim || p > st.cand_prob[count - 1] {
-                let pos = if count < k_lim { count } else { count - 1 }
-                if count < k_lim { count += 1 }
-                while pos > 0 && p > st.cand_prob[pos - 1] {
-                    st.cand_prob[pos] = st.cand_prob[pos - 1]
-                    st.cand_idx[pos] = st.cand_idx[pos - 1]
-                    pos -= 1
-                }
-                st.cand_prob[pos] = p
-                st.cand_idx[pos] = i.to_u32()
-            }
+    if !st.cand_idx.is_empty() {
+        // Heapify once, then extract the top k into the tail, largest last.
+        for i in 0u64..n { st.cand_idx[i] = i.to_u32() }
+        let root = n / 2
+        while root > 0 {
+            root -= 1
+            sift_down(mut st.cand_idx, st.probs, root, n)
         }
-
-        // Apply top-p (nucleus) cutoff over the sorted top candidates
-        let keep = count
+        let k = if st.cfg.top_k == 0 { n } else { std.num.min(n, st.cfg.top_k.to_u64()) }
+        let size = n
+        let mass: f64 = 0.0
+        for _ in 0u64..k {
+            let id = st.cand_idx[0]
+            size -= 1
+            st.cand_idx[0] = st.cand_idx[size]
+            st.cand_idx[size] = id
+            if size > 0 { sift_down(mut st.cand_idx, st.probs, 0, size) }
+            mass += st.probs[id.to_u64()].to_f64()
+        }
+        let keep = k
         if st.cfg.top_p > 0.0 && st.cfg.top_p < 1.0 {
-            let cum: f32 = 0.0
-            for j in 0u64..count {
-                cum += st.cand_prob[j]
-                if cum >= st.cfg.top_p {
-                    keep = j + 1
-                    break
-                }
+            let threshold = mass * st.cfg.top_p.to_f64()
+            mass = 0.0
+            for j in 0u64..k {
+                mass += st.probs[st.cand_idx[n - 1 - j].to_u64()].to_f64()
+                if mass >= threshold { keep = j + 1; break }
             }
         }
-        let renorm: f32 = 0.0
-        for j in 0u64..keep {
-            renorm += st.cand_prob[j]
-        }
-
         let (next_s, r_bits) = next_u64(mut st.rng_state)
         st.rng_state = next_s
-        let u = ((r_bits >> 40).to_f32()) / 16_777_216.0
-        let target = u * renorm
-        let cdf: f32 = 0.0
+        let target = (r_bits >> 40).to_f64() / 16_777_216.0 * mass
+        let cdf: f64 = 0.0
         for j in 0u64..keep {
-            cdf += st.cand_prob[j]
-            if cdf >= target {
-                return st.cand_idx[j]
-            }
+            let id = st.cand_idx[n - 1 - j]
+            cdf += st.probs[id.to_u64()].to_f64()
+            if target < cdf { return id }
         }
-        return st.cand_idx[keep - 1]
+        return st.cand_idx[n - keep]
     }
 
     let (next_s, r_bits) = next_u64(mut st.rng_state)

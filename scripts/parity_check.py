@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
-from pathlib import Path
 
 
 def run_qwen_blood(binary: str, model_dir: str, prompt: str, max_tokens: int, enable_thinking: bool) -> tuple[list[int], str]:
@@ -24,12 +23,14 @@ def run_qwen_blood(binary: str, model_dir: str, prompt: str, max_tokens: int, en
     ]
     if enable_thinking:
         cmd.append("--enable-thinking")
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    tokens: list[int] = []
-    for line in proc.stderr.splitlines():
+    proc = subprocess.run(cmd, capture_output=True, check=True)
+    tokens = None
+    for line in proc.stderr.decode().splitlines():
         if line.startswith("[tokens]"):
             tokens = [int(x) for x in line.split()[1:]]
-    return tokens, proc.stdout.strip()
+    if tokens is None or not proc.stdout.endswith(b"\n"):
+        raise ValueError("Incomplete Blood token dump or output")
+    return tokens, proc.stdout[:-1].decode("utf-8")
 
 
 def run_mlx_lm(model_dir: str, prompt: str, max_tokens: int, enable_thinking: bool) -> tuple[list[int], str]:
@@ -52,7 +53,7 @@ def run_mlx_lm(model_dir: str, prompt: str, max_tokens: int, enable_thinking: bo
         if tok_id in tokenizer.eos_token_ids:
             break
         gen_ids.append(tok_id)
-    text = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+    text = tokenizer.decode(gen_ids, skip_special_tokens=True)
     return gen_ids, text
 
 
@@ -82,7 +83,10 @@ def main() -> int:
             break
 
     if first_diff is None and len(qb_ids) == len(mlx_ids):
-        print(f"\n[PASS] Exact 100% greedy token parity ({len(qb_ids)}/{len(mlx_ids)} tokens identical)!")
+        if qb_text != mlx_text:
+            print(f"[FAIL] Decoded text differs for identical IDs: Blood {qb_text!r}, MLX {mlx_text!r}")
+            return 1
+        print(f"\n[PASS] Exact 100% greedy token and text parity ({len(qb_ids)}/{len(mlx_ids)} tokens identical)!")
         return 0
 
     print(f"\n[FAIL] Token divergence at index {first_diff}: qwen-blood={qb_ids[:10]} vs mlx-lm={mlx_ids[:10]}")

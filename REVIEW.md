@@ -41,7 +41,44 @@ Any agent reviewing `qwen-blood` MUST enforce the following 6 rules before signi
 
 ## Latest Review
 
-### Review #4 — Review #3 P1/P2 Kernel Coverage, Sampler, Shader & CLI Hardening
+### Review #5 remediation — 2026-12-30
+
+All six P1 and seven P2 findings below have implementation changes. Live 9B parity and roofline sign-off remain open under PLAN.md R9.
+
+- Metal completion returns a negative error on failure. Decode checks it before advancing position or reading output. The GQA reference covers four query heads across two distinct KV heads.
+- The sampler uses preallocated heap storage for the full vocabulary and applies the nucleus threshold to the retained top-k mass. Regression tests cover the 1,024-token case, combined filters, and zero sampling allocations.
+- HTTP checks appended token bytes for stop sequences before requesting another decode step. CLI and HTTP bound ID storage by the remaining context, including the prediction from prefill. CLI numeric validation covers u32 narrowing and f32 temperature limits.
+- Both benchmark children signal the parent at first token and report lifetime peak physical footprint. The harness enforces the same context limit and checks prompt and decode counts. Blood uses 5.45 GB per decoded token. The parity harness checks exact text and IDs, preserving whitespace.
+- Verification ran on Apple M3. Blood check, lint and build passed. All 19 tests passed with host Metal access. Python fixtures exercised context clamping, first-token timing, peak footprint and whitespace-sensitive parity failures.
+- A live smoke test with `./qwen-blood --model models/Qwen3.5-9B-4bit --prompt Merhaba --ctx-size 128 --max-tokens 2 --bench` stopped at the alignment guard for `language_model.lm_head.weight` (offset 33358650). The run produced no parity or throughput result.
+
+### Review #5 — Astra Independent Code Review
+- **Date:** 2026-12-29
+- **Reviewer:** Astra
+- **Snapshot:** Commit `a1362e4` (`csrc/{metal_bridge.m,shaders.metal}`, `src/{sampler,http_server,cli,metal_ffi_tests}.blood`, `main.blood`, `scripts/{bench_vs_mlx.py,parity_check.py}`)
+- **Sign-off Status:** `ACTION REQUIRED — 6 P1 & 7 P2 FINDINGS (GPU TESTS NOT RUN IN REVIEWER SANDBOX DUE TO NO DEFAULT METAL DEVICE)`
+- **Reviewer Execution Notes:**
+  - `blood check`, `blood lint`, and `blood build` passed.
+  - `blood test`: 10 cached passes, 6 GPU test failures in Astra's sandbox solely because no default Metal device was available (GPU parity not independently confirmed in that environment; previously 16/16 passed on host Apple M3).
+- **P1 Findings:**
+  1. **Propagate Metal execution failures before advancing the model (`csrc/metal_bridge.m:334-337`):** `[cmd waitUntilCompleted]` also returns when a command buffer fails (`MTLCommandBufferStatusError`). The bridge reads only timestamps, so `step_token_greedy` increments `m.pos` and can return success with a stale argmax or partially updated recurrent state. Check `[cmd status]` and propagate failure separately from elapsed time before consuming output or advancing the model.
+  2. **Remove the implicit 256-token cap from nucleus sampling (`src/sampler.blood:30-33`):** With `top_k=0`, 1,024 equal logits, and `top_p=0.9`, the nucleus needs 922 tokens, but `cand_idx`/`cand_prob` cap at 256 (affecting the HTTP path which sets `top_k=0`). Preallocate full workspace when no smaller `top_k` limit is requested.
+  3. **Stop decoding when the first HTTP stop sequence completes (`src/http_server.blood:248-252`):** Stop strings are searched only after generation finishes, so a match on early tokens still runs until EOS, `max_ctx`, or `max_tokens`, and inflates `usage.completion_tokens`. Check incrementally as token bytes arrive, retaining enough suffix to match across token boundaries.
+  4. **Bound generated-token storage by remaining context (`src/http_server.blood:215`, `main.blood:138`):** `Vec.with_capacity(max_tokens)` reserves for the full request-supplied `max_tokens` before clamping against remaining `model.max_ctx`, allowing a huge `u32` to request gigabytes on 16 GB M3. Clamp `max_tokens` to remaining context before reserving.
+  5. **Use the same bandwidth conversion for both engines (`main.blood:204-205`):** `(tg_tok_s_x10 * 545) / 1000` is off by 10× (at `10.0 tok/s`, `tg_tok_s_x10 = 100`, printing `5.4 GB/s` instead of `54.5 GB/s`). Divide by `100` to match `scripts/bench_vs_mlx.py`.
+  6. **Include interpreter and MLX startup in cold-start TTFT (`scripts/bench_vs_mlx.py:96-98`):** The MLX timer starts after `import mlx.core, mlx_lm` completes, excluding Python/MLX startup from cold-start TTFT. Time a first-token signal from the parent process launch for both binaries.
+- **P2 Findings:**
+  1. **Apply `top_p` to the renormalized `top_k` distribution (`src/sampler.blood:129-132`):** Compare cumulative mass against `top_p * top_k_mass` rather than raw `top_p` over full-vocab probabilities.
+  2. **Validate integer flags against their destination width (`src/cli.blood:74`):** Check `v <= 4_294_967_295` for `--ctx-size` and `--max-tokens` before `.to_u32()` so values like `4294967297` error instead of wrapping.
+  3. **Reject temperatures that overflow `f32` (`src/cli.blood:84-87`):** `--temp 1e100` narrows to `+inf` in `f32`, making `1.0 / temp == 0.0`. Validate `std.f32.is_finite(t)` and `t >= 0.0`.
+  4. **Exercise grouped query-head mapping in GQA parity test (`src/metal_ffi_tests.blood:343-344`):** `num_q_heads=1, num_kv_heads=1` never tests grouping; use `num_kv_heads >= 2` and `num_q_heads > num_kv_heads` with distinct K/V per KV head.
+  5. **Enforce the same context limit in both benchmark runs (`scripts/bench_vs_mlx.py:140-141`):** Apply `--ctx-size` equally to `mlx-lm` (clamp `max_tokens` to remaining context or reject if prompt exceeds `ctx_size`).
+  6. **Measure peak footprint rather than final resident snapshot (`scripts/bench_vs_mlx.py:93-94`, `csrc/metal_bridge.m`):** Use `ledger_phys_footprint_peak` on both engines instead of end-of-run `phys_footprint`.
+  7. **Check decoded text before declaring parity (`scripts/parity_check.py:85-87`):** Assert exact decoded string equality (stripping only the CLI's single trailing `\n`, not `.strip()`), not just token IDs.
+
+---
+
+### Archive: Review #4 — Review #3 P1/P2 Kernel Coverage, Sampler, Shader & CLI Hardening
 - **Date:** 2026-12-29
 - **Snapshot:** Post-Review #3 fixes (`csrc/shaders.metal`, `src/{sampler,sampler_tests,cli,http_server,metal_ffi_tests}.blood`)
 - **Sign-off Status:** `READY FOR LIVE 9B PARITY & BENCHMARKING — 0 P0 BLOCKERS, ALL UNIT/GPU KERNEL GAPS CLOSED`

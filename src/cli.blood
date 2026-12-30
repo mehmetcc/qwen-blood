@@ -71,12 +71,20 @@ pub fn parse_args(args: [str]) -> CliArgs {
                 std.Malformed { .. } => { out.parse_error = "invalid integer for --ctx-size: ${args[i + 1]}"; break }
                 std.Overflow { .. } => { out.parse_error = "overflow for --ctx-size: ${args[i + 1]}"; break }
             }
+            if v > std.u32.MAX.to_u64() {
+                out.parse_error = "overflow for --ctx-size: ${args[i + 1]}"
+                break
+            }
             out.ctx_size = v.to_u32()
             i += 2
         } else if a == "--max-tokens" && i + 1 < args.len() {
             let v = std.num.parse_u64(args[i + 1]) catch {
                 std.Malformed { .. } => { out.parse_error = "invalid integer for --max-tokens: ${args[i + 1]}"; break }
                 std.Overflow { .. } => { out.parse_error = "overflow for --max-tokens: ${args[i + 1]}"; break }
+            }
+            if v > std.u32.MAX.to_u64() {
+                out.parse_error = "overflow for --max-tokens: ${args[i + 1]}"
+                break
             }
             out.max_tokens = v.to_u32()
             i += 2
@@ -85,6 +93,10 @@ pub fn parse_args(args: [str]) -> CliArgs {
                 std.Malformed { .. } => { out.parse_error = "invalid float for --temp: ${args[i + 1]}"; break }
             }
             out.temperature = v.to_f32()
+            if v < 0.0 || !std.f32.is_finite(out.temperature) {
+                out.parse_error = "invalid or overflowing --temp: ${args[i + 1]}"
+                break
+            }
             i += 2
         } else if a == "--seed" && i + 1 < args.len() {
             let v = std.num.parse_u64(args[i + 1]) catch {

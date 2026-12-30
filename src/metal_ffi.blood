@@ -14,7 +14,7 @@ pub extern service MetalC {
 
     fn recommended_max_bytes() -> u64 = "qb_metal_recommended_max_bytes"
     fn total_ram() -> u64 = "qb_sys_total_ram"
-    fn phys_footprint() -> u64 = "qb_sys_phys_footprint"
+    fn peak_phys_footprint() -> u64 = "qb_sys_peak_phys_footprint"
     fn swap_used_bytes() -> u64 = "qb_sys_swap_used_bytes"
 
     fn mmap_shard(path: std.ffi.CStr) -> u32 = "qb_metal_mmap_shard"
@@ -27,7 +27,7 @@ pub extern service MetalC {
     fn read_buf_u32(handle: u32, offset: u64, @ptr mut dst: [u32], nbytes: u64) -> i32 = "qb_metal_read_buf"
 
     fn begin_graph() -> i32 = "qb_metal_begin_graph"
-    fn end_graph_sync() -> u64 = "qb_metal_end_graph_sync"
+    fn end_graph_sync() -> i64 = "qb_metal_end_graph_sync"
 
     fn op_embed_q4(
         w_buf: u32, w_off: u64,

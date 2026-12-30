@@ -778,7 +778,9 @@ pub fn QwenModel.step_token_greedy(
         }
     }
 
-    let gpu_ns = qwen_blood.metal_ffi.MetalC.end_graph_sync()
+    let elapsed = qwen_blood.metal_ffi.MetalC.end_graph_sync()
+    if elapsed < 0 { return (0, 0, elapsed.to_i32()) }
+    let gpu_ns = elapsed.to_u64()
     m.pos += 1
 
     if !compute_logits {

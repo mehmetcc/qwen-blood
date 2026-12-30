@@ -117,7 +117,7 @@ pub fn serve_openai(
         let body_bytes = raw_slice[body_off..n]
         let cur = std.json.Cursor.new(body_bytes)
         let model_name = cur.str_or("model", "Qwen3.5-9B") catch { std.json.Bad { .. } => "Qwen3.5-9B" }
-        let max_tokens = (cur.u64_or("max_tokens", 512) catch { std.json.Bad { .. } => 512 }).to_u32()
+        let max_tokens = cur.u64_or("max_tokens", 512) catch { std.json.Bad { .. } => 512 }
         let enable_thinking = cur.bool_or("enable_thinking", default_thinking) catch { std.json.Bad { .. } => default_thinking }
 
         let msgs: Vec<qwen_blood.tokenizer.ChatMessage> = []
@@ -212,15 +212,31 @@ pub fn serve_openai(
             continue()
         }
 
-        let gen_ids: Vec<u32> = Vec.with_capacity(max_tokens.to_u64())
+        let limit = std.num.min(max_tokens, (model.max_ctx - model.pos).to_u64() + 1)
+        let ids: Vec<u32> = Vec.with_capacity(if stop_seqs.is_empty() { limit } else { 0 })
+        let generated: u64 = 0
+        let output = std.bytes.Bytes.new()
+        let cut_at: u64 = 0
         let finish_reason = "length"
-        for gi in 0u32..max_tokens {
+        for gi in 0u64..limit {
             if next_tok == tok.im_end_id || next_tok == tok.eos_id || next_tok == model.cfg.eos_token_id {
                 finish_reason = "stop"
                 break
             }
-            gen_ids.push(next_tok)
-            if gi + 1 == max_tokens || model.pos >= model.max_ctx {
+            generated += 1
+            if stop_seqs.is_empty() {
+                ids.push(next_tok)
+            } else {
+                let prev_len = output.len()
+                tok.decode_token_bytes(next_tok, true, mut output)
+                cut_at = output.len()
+                if first_stop(output.view_of(), prev_len, stop_seqs) is .Some(offset) {
+                    cut_at = offset
+                    finish_reason = "stop"
+                    break
+                }
+            }
+            if gi + 1 == limit {
                 break
             }
             let (t, _, rc) = model.step_token_greedy(next_tok, true)
@@ -245,24 +261,38 @@ pub fn serve_openai(
             continue()
         }
 
-        let reply = tok.decode(gen_ids, true)
-        let cut_at = reply.len()
-        let hit_stop = false
-        for si in 0u64..stop_seqs.len() {
-            if (try reply.find(stop_seqs[si])).ok() is .Some(idx) {
-                if idx < cut_at {
-                    cut_at = idx
-                    hit_stop = true
-                }
-            }
+        let final_reply = if stop_seqs.is_empty() {
+            tok.decode(ids, true)
+        } else {
+            std.text.from_utf8_lossy(output.view_of()[0..cut_at])
         }
-        if hit_stop {
-            finish_reason = "stop"
-        }
-        let final_reply: view str = reply[0..cut_at]
-        let json_body = build_chat_completion_json(model_name, final_reply, finish_reason, prompt_ids.len(), gen_ids.len())
+        let json_body = build_chat_completion_json(model_name, final_reply, finish_reason, prompt_ids.len(), generated)
         send_json_response(cfd, "200 OK", json_body)
         HttpC.close(cfd)
         continue()
     }
+}
+
+// Only newly appended bytes can complete a previously unmatched stop sequence.
+priv fn first_stop(output: [u8], previous: u64, stops: [str]) -> Option<u64> {
+    let best = output.len()
+    for stop in stops {
+        let n = stop.len()
+        if n == 0 || n > output.len() { continue }
+        let start = if previous >= n { previous - n + 1 } else { 0 }
+        for i in start..=(output.len() - n) {
+            if i >= best { break }
+            let j: u64 = 0
+            while j < n && output[i + j] == stop.byte(j) { j += 1 }
+            if j == n { best = i; break }
+        }
+    }
+    if best < output.len() { .Some(best) } else { .None }
+}
+
+test "HTTP stop matches across token and UTF-8 boundaries" {
+    let stops: Vec<str> = ["ğ!", "!"]
+    let bytes = std.bytes.of_str("ağ!tail")
+    assert first_stop(bytes.view_of()[0..2], 1, stops).is_none()
+    assert first_stop(bytes, 2, stops) == .Some(1)
 }
