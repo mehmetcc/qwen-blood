@@ -26,6 +26,19 @@ inline float load_scale_or_bias(device const uchar* base, uint idx, uint dtype_c
     }
 }
 
+// Keep fp32 accumulators and recurrent state. Materialized activations follow
+// the embedding dtype, including rounding between projections and residual adds.
+#if QB_ACTIVATION_DTYPE == 2
+typedef bfloat cache_scalar;
+inline float activation(float x) { return float(bfloat(x)); }
+#elif QB_ACTIVATION_DTYPE == 1
+typedef half cache_scalar;
+inline float activation(float x) { return float(half(x)); }
+#else
+typedef half cache_scalar;
+inline float activation(float x) { return x; }
+#endif
+
 inline float silu_f32(float x) {
     return x / (1.0f + exp(-x));
 }
@@ -71,7 +84,7 @@ kernel void embed_q4_affine(
     uint sb_idx = p.token_id * groups_per_row + grp_idx;
     float s = load_scale_or_bias(scales, sb_idx, p.scale_dtype);
     float b = load_scale_or_bias(biases, sb_idx, p.scale_dtype);
-    out[tid] = fma(q, s, b);
+    out[tid] = activation(fma(q, s, b));
 }
 
 // ============================================================================
@@ -122,7 +135,7 @@ kernel void rmsnorm_f32(
     float offset = float(p.add_one);
     for (uint i = tid; i < p.dim; i += tg_size) {
         float w = load_scalar_f32(weight, i, p.weight_dtype) + offset;
-        out[i] = x[i] * inv_rms * w;
+        out[i] = activation(x[i] * inv_rms * w);
     }
 }
 
@@ -191,9 +204,9 @@ kernel void gemv_q4_affine(
     float sum = simd_sum(acc);
     if (simd_lane == 0u) {
         if (p.add_residual != 0u) {
-            out[row] += sum;
+            out[row] = activation(out[row] + activation(sum));
         } else {
-            out[row] = sum;
+            out[row] = activation(sum);
         }
     }
 }
@@ -210,7 +223,7 @@ kernel void fused_swiglu_mul(
     uint tid [[thread_position_in_grid]])
 {
     if (tid >= n) return;
-    out[tid] = silu_f32(gate[tid]) * up[tid];
+    out[tid] = activation(silu_f32(gate[tid]) * up[tid]);
 }
 
 // ============================================================================
@@ -252,7 +265,7 @@ kernel void deltanet_conv_silu_step(
     float w3 = load_scalar_f32(conv_w, w_base + 3u, p.w_dtype);
 
     float y = fma(s0, w0, fma(s1, w1, fma(s2, w2, s3 * w3)));
-    conv_out[c] = silu_f32(y);
+    conv_out[c] = activation(silu_f32(activation(y)));
 }
 
 // ============================================================================
@@ -320,7 +333,7 @@ kernel void deltanet_recurrent_step(
         q2 = simd_sum(q2);
         if (simd_lane == 0u) {
             // normalize_qk: inv_scale = 1/sqrt(128), q = (q / sqrt(sum(q^2) + eps)) * inv_scale
-            tg_scalars[0] = rsqrt(q2 + p.eps) * rsqrt(float(p.head_k_dim));
+            tg_scalars[0] = rsqrt((q2 + p.eps) / float(p.head_k_dim));
         }
     } else if (simd_id == 1u) {
         float k2 = 0.0f;
@@ -330,21 +343,21 @@ kernel void deltanet_recurrent_step(
         }
         k2 = simd_sum(k2);
         if (simd_lane == 0u) {
-            tg_scalars[1] = rsqrt(k2 + p.eps);
+            tg_scalars[1] = rsqrt((k2 + p.eps) / float(p.head_k_dim));
         }
     } else if (simd_id == 2u && simd_lane == 0u) {
         float alog = load_scalar_f32(a_log, hv, p.a_log_dtype);
         float dtb = load_scalar_f32(dt_bias, hv, p.dt_dtype);
-        float g = exp(-exp(alog) * softplus_f32(a_in[hv] + dtb));
-        float beta = sigmoid_f32(b_in[hv]);
+        float g = exp(-exp(alog) * activation(softplus_f32(activation(a_in[hv] + dtb))));
+        float beta = activation(sigmoid_f32(b_in[hv]));
         tg_scalars[2] = g;
         tg_scalars[3] = beta;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < 128u) {
-        q_shared[tid] *= tg_scalars[0];
-        k_shared[tid] *= tg_scalars[1];
+        q_shared[tid] = activation(activation(q_shared[tid] * tg_scalars[0]) / float(p.head_k_dim));
+        k_shared[tid] = activation(activation(k_shared[tid] * tg_scalars[1]) * activation(rsqrt(float(p.head_k_dim))));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -372,7 +385,7 @@ kernel void deltanet_recurrent_step(
 
         float y_val = simd_sum(dot(sv, qv));
         if (simd_lane == 0u) {
-            y_shared[dv] = y_val;
+            y_shared[dv] = activation(y_val);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -396,7 +409,7 @@ kernel void deltanet_recurrent_step(
         float nw = load_scalar_f32(norm_w, tid, p.norm_dtype);
         float z_val = z_in[hv * 128u + tid];
         float normed = y_shared[tid] * inv_rms * nw;
-        out[hv * 128u + tid] = normed * silu_f32(z_val);
+        out[hv * 128u + tid] = activation(activation(normed) * silu_f32(z_val));
     }
 }
 
@@ -428,8 +441,8 @@ kernel void attn_qk_norm_rope_kv_append(
     device const uchar* k_norm_w   [[buffer(4)]], // [head_dim]
     device float* q_out            [[buffer(5)]], // [num_q_heads * head_dim]
     device float* gate_out         [[buffer(6)]], // [num_q_heads * head_dim]
-    device half* k_cache           [[buffer(7)]], // [num_kv_heads * max_ctx * head_dim]
-    device half* v_cache           [[buffer(8)]], // [num_kv_heads * max_ctx * head_dim]
+    device cache_scalar* k_cache           [[buffer(7)]], // [num_kv_heads * max_ctx * head_dim]
+    device cache_scalar* v_cache           [[buffer(8)]], // [num_kv_heads * max_ctx * head_dim]
     constant AttnPrepParams& p     [[buffer(9)]],
     uint head_idx [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
@@ -460,7 +473,7 @@ kernel void attn_qk_norm_rope_kv_append(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < p.head_dim) {
             float w = load_scalar_f32(q_norm_w, tid, p.norm_dtype) + w_off;
-            buf[tid] = val * shared_sum[0] * w;
+            buf[tid] = activation(val * shared_sum[0] * w);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < p.head_dim) {
@@ -479,7 +492,7 @@ kernel void attn_qk_norm_rope_kv_append(
                 float s = sin(angle);
                 out_v = buf[j] * s + buf[tid] * c;
             }
-            q_out[head_idx * p.head_dim + tid] = out_v;
+            q_out[head_idx * p.head_dim + tid] = activation(out_v);
         }
     } else {
         // Process K & V head (head_idx in num_q_heads .. num_q_heads + num_kv_heads - 1)
@@ -501,7 +514,7 @@ kernel void attn_qk_norm_rope_kv_append(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < p.head_dim) {
             float w = load_scalar_f32(k_norm_w, tid, p.norm_dtype) + w_off;
-            buf[tid] = val * shared_sum[0] * w;
+            buf[tid] = activation(val * shared_sum[0] * w);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < p.head_dim) {
@@ -521,8 +534,8 @@ kernel void attn_qk_norm_rope_kv_append(
                 out_k = buf[j] * s + buf[tid] * c;
             }
             uint64_t slot = (uint64_t(kv_h) * p.max_ctx + p.pos) * p.head_dim + tid;
-            k_cache[slot] = half(out_k);
-            v_cache[slot] = half(src_v[tid]);
+            k_cache[slot] = cache_scalar(out_k);
+            v_cache[slot] = cache_scalar(src_v[tid]);
         }
     }
 }
@@ -545,8 +558,8 @@ struct GqaDecodeParams {
 kernel void gqa_decode_attn_gated(
     device const float* q_in    [[buffer(0)]], // [num_q_heads * head_dim]
     device const float* gate_in [[buffer(1)]], // [num_q_heads * head_dim]
-    device const half* k_cache  [[buffer(2)]], // [num_kv_heads * max_ctx * head_dim]
-    device const half* v_cache  [[buffer(3)]], // [num_kv_heads * max_ctx * head_dim]
+    device const cache_scalar* k_cache  [[buffer(2)]], // [num_kv_heads * max_ctx * head_dim]
+    device const cache_scalar* v_cache  [[buffer(3)]], // [num_kv_heads * max_ctx * head_dim]
     device float* out           [[buffer(4)]], // [num_q_heads * head_dim]
     constant GqaDecodeParams& p [[buffer(5)]],
     uint qh [[threadgroup_position_in_grid]],
@@ -565,8 +578,8 @@ kernel void gqa_decode_attn_gated(
     if (tid < p.head_dim) q_shared[tid] = q_val;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device const half* k_head = k_cache + uint64_t(kv_h) * p.max_ctx * p.head_dim;
-    device const half* v_head = v_cache + uint64_t(kv_h) * p.max_ctx * p.head_dim;
+    device const cache_scalar* k_head = k_cache + uint64_t(kv_h) * p.max_ctx * p.head_dim;
+    device const cache_scalar* v_head = v_cache + uint64_t(kv_h) * p.max_ctx * p.head_dim;
 
     float m_i = -FLT_MAX;
     float l_i = 0.0f;
@@ -604,7 +617,7 @@ kernel void gqa_decode_attn_gated(
     if (tid < p.head_dim) {
         float attn_out = o_i / l_i;
         float g_val = gate_in[qh * p.head_dim + tid];
-        out[qh * p.head_dim + tid] = attn_out * sigmoid_f32(g_val);
+        out[qh * p.head_dim + tid] = activation(activation(attn_out) * activation(sigmoid_f32(g_val)));
     }
 }
 
@@ -662,5 +675,65 @@ kernel void argmax_f32(
             }
         }
         out_idx[0] = (fi == 0xFFFFFFFFu) ? 0u : fi;
+    }
+}
+
+// One group computes eight prompt tokens by 32 output rows. Each packed weight
+// is expanded once per tile, and the recurrent kernels still run in token order.
+struct GemmParams {
+    uint rows, cols, group_size, dtype, residual, tokens, stride;
+};
+
+kernel void gemm_q4_affine(
+    device const uint* packed [[buffer(0)]],
+    device const uchar* scales [[buffer(1)]],
+    device const uchar* biases [[buffer(2)]],
+    device const float* x [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant GemmParams& p [[buffer(5)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float inputs[8 * 64], weights[32 * 64], result[8 * 32];
+    simdgroup_float8x8 acc(0.0f);
+    for (uint k = 0; k < p.cols; k += 64) {
+        for (uint i = tid; i < 8 * 64; i += 128) {
+            uint token = tile.y * 8 + i / 64;
+            inputs[i] = token < p.tokens ? x[token * p.stride + k + i % 64] : 0.0f;
+        }
+        for (uint word = tid; word < 32 * 8; word += 128) {
+            uint row = tile.x * 32 + word / 8;
+            uint bits = 0;
+            float scale = 0, bias = 0;
+            if (row < p.rows) {
+                bits = packed[row * (p.cols / 8) + k / 8 + word % 8];
+                uint group = row * (p.cols / 64) + k / 64;
+                scale = load_scale_or_bias(scales, group, p.dtype);
+                bias = load_scale_or_bias(biases, group, p.dtype);
+            }
+            for (uint n = 0; n < 8; ++n) {
+                weights[word * 8 + n] = activation(fma(float(bits & 15), scale, bias));
+                bits >>= 4;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint col = 0; col < 64; col += 8) {
+            simdgroup_float8x8 a, b;
+            simdgroup_load(a, inputs + col, 64);
+            simdgroup_load(b, weights + simd * 8 * 64 + col, 64, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc, a, b, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(acc, result + simd * 8, 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 8 * 32; i += 128) {
+        uint token = tile.y * 8 + i / 32, row = tile.x * 32 + i % 32;
+        if (token < p.tokens && row < p.rows) {
+            uint at = token * p.stride + row;
+            float v = activation(result[i]);
+            out[at] = p.residual ? activation(out[at] + v) : v;
+        }
     }
 }

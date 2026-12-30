@@ -29,6 +29,7 @@ static id<MTLLibrary> g_lib = nil;
 static id<MTLComputePipelineState> g_pso_embed_q4 = nil;
 static id<MTLComputePipelineState> g_pso_rmsnorm = nil;
 static id<MTLComputePipelineState> g_pso_gemv_q4 = nil;
+static id<MTLComputePipelineState> g_pso_gemm_q4 = nil;
 static id<MTLComputePipelineState> g_pso_swiglu = nil;
 static id<MTLComputePipelineState> g_pso_deltanet_conv = nil;
 static id<MTLComputePipelineState> g_pso_deltanet_step = nil;
@@ -57,9 +58,12 @@ static id<MTLComputePipelineState> make_pso(NSString* name) {
     return pso;
 }
 
-int32_t qb_metal_init(const char* shader_path) {
+static uint32_t g_activation_dtype;
+
+int32_t qb_metal_init(const char* shader_path, uint32_t activation_dtype) {
     @autoreleasepool {
-        if (g_dev != nil) return 0;
+        if (g_dev != nil) return g_activation_dtype == activation_dtype && g_pso_argmax ? 0 : -6;
+        g_activation_dtype = activation_dtype;
         g_dev = MTLCreateSystemDefaultDevice();
         if (!g_dev) {
             fprintf(stderr, "[qwen-blood metal] failed to create default Metal device\n");
@@ -100,6 +104,10 @@ int32_t qb_metal_init(const char* shader_path) {
         }
 
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        NSString* prefix = activation_dtype == 2 ? @"#define QB_ACTIVATION_DTYPE 2\n" :
+                           activation_dtype == 1 ? @"#define QB_ACTIVATION_DTYPE 1\n" :
+                                                   @"#define QB_ACTIVATION_DTYPE 0\n";
+        src = [prefix stringByAppendingString:src];
         opts.fastMathEnabled = NO;
         g_lib = [g_dev newLibraryWithSource:src options:opts error:&err];
         if (!g_lib) {
@@ -111,6 +119,7 @@ int32_t qb_metal_init(const char* shader_path) {
         g_pso_embed_q4      = make_pso(@"embed_q4_affine");
         g_pso_rmsnorm       = make_pso(@"rmsnorm_f32");
         g_pso_gemv_q4       = make_pso(@"gemv_q4_affine");
+        g_pso_gemm_q4       = make_pso(@"gemm_q4_affine");
         g_pso_swiglu        = make_pso(@"fused_swiglu_mul");
         g_pso_deltanet_conv = make_pso(@"deltanet_conv_silu_step");
         g_pso_deltanet_step = make_pso(@"deltanet_recurrent_step");
@@ -118,7 +127,7 @@ int32_t qb_metal_init(const char* shader_path) {
         g_pso_gqa_decode    = make_pso(@"gqa_decode_attn_gated");
         g_pso_argmax        = make_pso(@"argmax_f32");
 
-        if (!g_pso_embed_q4 || !g_pso_rmsnorm || !g_pso_gemv_q4 || !g_pso_swiglu ||
+        if (!g_pso_embed_q4 || !g_pso_rmsnorm || !g_pso_gemv_q4 || !g_pso_gemm_q4 || !g_pso_swiglu ||
             !g_pso_deltanet_conv || !g_pso_deltanet_step || !g_pso_attn_prep ||
             !g_pso_gqa_decode || !g_pso_argmax) {
             return -5;
@@ -142,6 +151,7 @@ void qb_metal_shutdown(void) {
         g_pso_embed_q4 = nil;
         g_pso_rmsnorm = nil;
         g_pso_gemv_q4 = nil;
+        g_pso_gemm_q4 = nil;
         g_pso_swiglu = nil;
         g_pso_deltanet_conv = nil;
         g_pso_deltanet_step = nil;
@@ -438,6 +448,47 @@ int32_t qb_op_gemv_q4(
     [g_enc setBytes:&p length:sizeof(p) atIndex:5];
     [g_enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return 0;
+}
+
+int32_t qb_op_gemm_q4(
+    uint32_t w_buf, uint64_t w_off,
+    uint32_t s_buf, uint64_t s_off,
+    uint32_t b_buf, uint64_t b_off,
+    uint32_t x_buf, uint64_t x_off,
+    uint32_t out_buf, uint64_t out_off,
+    uint32_t out_features, uint32_t in_features,
+    uint32_t group_size, uint32_t scale_dtype, uint32_t add_residual, uint32_t tokens, uint32_t stride)
+{
+    if (!g_enc) return -1;
+    if (!tokens || tokens > 32 || !out_features || !in_features ||
+        group_size != 64 || in_features % 64 || scale_dtype < 1 || scale_dtype > 2 ||
+        stride < in_features || stride < out_features || stride % 2) return -2;
+    id<MTLBuffer> bw = get_buf(w_buf, w_off);
+    id<MTLBuffer> bs = get_buf(s_buf, s_off);
+    id<MTLBuffer> bb = get_buf(b_buf, b_off);
+    id<MTLBuffer> bx = get_buf(x_buf, x_off);
+    id<MTLBuffer> bo = get_buf(out_buf, out_off);
+    uint64_t elements = (uint64_t)out_features * in_features;
+    uint64_t last_row = (uint64_t)(tokens - 1) * stride;
+    if (!bw || !bs || !bb || !bx || !bo ||
+        elements / 2 > g_slots[w_buf].size_bytes - w_off ||
+        elements / 32 > g_slots[s_buf].size_bytes - s_off ||
+        elements / 32 > g_slots[b_buf].size_bytes - b_off ||
+        (last_row + in_features) * 4 > g_slots[x_buf].size_bytes - x_off ||
+        (last_row + out_features) * 4 > g_slots[out_buf].size_bytes - out_off) return -2;
+
+    uint32_t p[] = {out_features, in_features, group_size, scale_dtype, add_residual, tokens, stride};
+    uint32_t n_tg = (out_features + 31u) / 32u;
+    [g_enc setComputePipelineState:g_pso_gemm_q4];
+    [g_enc setBuffer:bw offset:(NSUInteger)w_off atIndex:0];
+    [g_enc setBuffer:bs offset:(NSUInteger)s_off atIndex:1];
+    [g_enc setBuffer:bb offset:(NSUInteger)b_off atIndex:2];
+    [g_enc setBuffer:bx offset:(NSUInteger)x_off atIndex:3];
+    [g_enc setBuffer:bo offset:(NSUInteger)out_off atIndex:4];
+    [g_enc setBytes:&p length:sizeof(p) atIndex:5];
+    [g_enc dispatchThreadgroups:MTLSizeMake(n_tg, (tokens + 7u) / 8u, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     return 0;
 }
 

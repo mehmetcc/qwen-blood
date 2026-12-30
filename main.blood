@@ -90,6 +90,13 @@ priv fn run_cli() -> u8 needs {
         return 1
     }
 
+    if opts.dump_tokens || opts.bench {
+        let ids = std.bytes.Bytes.new()
+        ids.push_str("[prompt-ids]")
+        for id in prompt_ids { ids.push_byte(' '); ids.push_u64(id.to_u64()) }
+        std.sys.Stdio.eprintln(ids.to_str() ?? "")
+    }
+
     // Pre-allocate sampler state (used when temperature > 0.0; greedy uses GPU argmax)
     let sampler_cfg = if opts.temperature <= 0.0 {
         qwen_blood.sampler.SamplerConfig.greedy()
@@ -111,26 +118,21 @@ priv fn run_cli() -> u8 needs {
     // Prefill
     let t_pp_start = std.sys.Clock.now()
     let next_tok: u32 = 0
-    for i in 0u64..prompt_ids.len() {
-        let is_last = (i + 1) == prompt_ids.len()
-        let (t, _, rc) = model.step_token_greedy(prompt_ids[i], is_last)
-        if rc != 0 {
-            std.sys.Stdio.eprintln("[qwen-blood] prefill failed at token $i (rc=$rc)")
-            return 1
-        }
-        if is_last {
-            if opts.temperature > 0.0 {
-                qwen_blood.metal_ffi.read_f32(model.scratch_buf, model.scratch.off_logits, mut logits_host.items.slice_mut(0, vocab_n)) catch {
-                    qwen_blood.metal_ffi.MetalError { message } => {
-                        std.sys.Stdio.eprintln("[qwen-blood] logits read error: $message")
-                        return 1
-                    }
-                }
-                next_tok = sampler_st.sample(logits_host)
-            } else {
-                next_tok = t
+    let (t, pp_gpu_ns, prefill_rc) = model.prefill(prompt_ids)
+    if prefill_rc != 0 {
+        std.sys.Stdio.eprintln("[qwen-blood] prefill failed (rc=$prefill_rc)")
+        return 1
+    }
+    if opts.temperature > 0.0 {
+        qwen_blood.metal_ffi.read_f32(model.scratch_buf, model.scratch.off_logits, mut logits_host.items.slice_mut(0, vocab_n)) catch {
+            qwen_blood.metal_ffi.MetalError { message } => {
+                std.sys.Stdio.eprintln("[qwen-blood] logits read error: $message")
+                return 1
             }
         }
+        next_tok = sampler_st.sample(logits_host)
+    } else {
+        next_tok = t
     }
     let t_first_tok = std.sys.Clock.now()
 
@@ -181,6 +183,22 @@ priv fn run_cli() -> u8 needs {
     write_stdout_or_log("\n")
     let t_tg_end = std.sys.Clock.now()
 
+    if opts.trace_logits && vocab_n >= 2 {
+        let weights: Vec<f32> = Vec.with_capacity(vocab_n)
+        for _ in 0u64..vocab_n { weights.push(0.0) }
+        qwen_blood.metal_ffi.read_f32(model.scratch_buf, model.scratch.off_logits, mut weights.items.slice_mut(0, vocab_n)) catch {
+            qwen_blood.metal_ffi.MetalError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        let best: u64 = 0
+        let runner: u64 = 1
+        if weights[runner] > weights[best] { best = 1; runner = 0 }
+        for i in 2u64..vocab_n {
+            if weights[i] > weights[best] { runner = best; best = i }
+            else if weights[i] > weights[runner] { runner = i }
+        }
+        std.sys.Stdio.eprintln("[logits] $best ${weights[best]} $runner ${weights[runner]}")
+    }
+
     if opts.dump_tokens {
         let tb = std.bytes.Bytes.with_capacity(gen_ids.len() * 8)
         tb.push_str("[tokens]")
@@ -207,7 +225,7 @@ priv fn run_cli() -> u8 needs {
         let bw_gbs_x10 = (tg_tok_s_x10 * 545) / 100
         let gpu_ms = total_gpu_ns / 1_000_000
 
-        std.sys.Stdio.eprintln("[bench] load=${load_ms}ms in_process_ttft=${ttft_ms}ms pp=${prompt_ids.len()}tok(${pp_ms}ms, ${pp_tok_s_x10 / 10}.${pp_tok_s_x10 % 10} tok/s) tg=${decode_steps}steps/${gen_ids.len()}tok(${tg_ms}ms, gpu=${gpu_ms}ms, ${tg_tok_s_x10 / 10}.${tg_tok_s_x10 % 10} tok/s, ~${bw_gbs_x10 / 10}.${bw_gbs_x10 % 10} GB/s = ${bw_gbs_x10 / 10}% of 100 GB/s M3 roofline) peak_phys=${footprint_mb}MB swap_delta=${swap_delta_mb}MB")
+        std.sys.Stdio.eprintln("[bench] load=${load_ms}ms in_process_ttft=${ttft_ms}ms pp_gpu=${pp_gpu_ns / 1_000_000}ms pp=${prompt_ids.len()}tok(${pp_ms}ms, ${pp_tok_s_x10 / 10}.${pp_tok_s_x10 % 10} tok/s) tg=${decode_steps}steps/${gen_ids.len()}tok(${tg_ms}ms, gpu=${gpu_ms}ms, ${tg_tok_s_x10 / 10}.${tg_tok_s_x10 % 10} tok/s, ~${bw_gbs_x10 / 10}.${bw_gbs_x10 % 10} GB/s = ${bw_gbs_x10 / 10}% of 100 GB/s M3 roofline) peak_phys=${footprint_mb}MB swap_delta=${swap_delta_mb}MB")
     }
     0
 }

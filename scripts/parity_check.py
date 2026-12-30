@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 
-def run_qwen_blood(binary: str, model_dir: str, prompt: str, max_tokens: int, enable_thinking: bool) -> tuple[list[int], str]:
+def run_qwen_blood(binary: str, model_dir: str, prompt: str, max_tokens: int, enable_thinking: bool) -> tuple[list[int], list[int], str]:
     cmd = [
         binary,
         "--model", model_dir,
@@ -24,16 +24,19 @@ def run_qwen_blood(binary: str, model_dir: str, prompt: str, max_tokens: int, en
     if enable_thinking:
         cmd.append("--enable-thinking")
     proc = subprocess.run(cmd, capture_output=True, check=True)
+    prompt_ids = None
     tokens = None
     for line in proc.stderr.decode().splitlines():
+        if line.startswith("[prompt-ids]"):
+            prompt_ids = [int(x) for x in line.split()[1:]]
         if line.startswith("[tokens]"):
             tokens = [int(x) for x in line.split()[1:]]
-    if tokens is None or not proc.stdout.endswith(b"\n"):
+    if prompt_ids is None or tokens is None or not proc.stdout.endswith(b"\n"):
         raise ValueError("Incomplete Blood token dump or output")
-    return tokens, proc.stdout[:-1].decode("utf-8")
+    return prompt_ids, tokens, proc.stdout[:-1].decode("utf-8")
 
 
-def run_mlx_lm(model_dir: str, prompt: str, max_tokens: int, enable_thinking: bool) -> tuple[list[int], str]:
+def run_mlx_lm(model_dir: str, prompt: str, max_tokens: int, enable_thinking: bool, blood_ids: list[int]) -> tuple[list[int], list[int], str]:
     import mlx.core as mx
     from mlx_lm import load
     from mlx_lm.generate import generate_step
@@ -48,13 +51,20 @@ def run_mlx_lm(model_dir: str, prompt: str, max_tokens: int, enable_thinking: bo
     )
     prompt_ids = mx.array(tokenizer.encode(formatted))
     gen_ids: list[int] = []
-    for token, _ in generate_step(prompt_ids, model, max_tokens=max_tokens):
+    shared_prefix = True
+    for token, logprobs in generate_step(prompt_ids, model, max_tokens=max_tokens):
         tok_id = int(token)
+        index = len(gen_ids)
+        if shared_prefix and index < len(blood_ids) and tok_id != blood_ids[index]:
+            shared_prefix = False
+            other = blood_ids[index]
+            print(f"[MLX] generated index {index}, candidate log-probabilities "
+                  f"{tok_id}={logprobs[tok_id].item():.6f}, {other}={logprobs[other].item():.6f}")
         if tok_id in tokenizer.eos_token_ids:
             break
         gen_ids.append(tok_id)
     text = tokenizer.decode(gen_ids, skip_special_tokens=True)
-    return gen_ids, text
+    return prompt_ids.tolist(), gen_ids, text
 
 
 def main() -> int:
@@ -69,27 +79,21 @@ def main() -> int:
     print(f"[parity] Model: {args.model}")
     print(f"[parity] Prompt: {args.prompt!r} (max_tokens={args.max_tokens}, thinking={args.enable_thinking})")
 
-    qb_ids, qb_text = run_qwen_blood(args.binary, args.model, args.prompt, args.max_tokens, args.enable_thinking)
-    mlx_ids, mlx_text = run_mlx_lm(args.model, args.prompt, args.max_tokens, args.enable_thinking)
+    qb_prompt, qb_ids, qb_text = run_qwen_blood(args.binary, args.model, args.prompt, args.max_tokens, args.enable_thinking)
+    mlx_prompt, mlx_ids, mlx_text = run_mlx_lm(args.model, args.prompt, args.max_tokens, args.enable_thinking, qb_ids)
 
     print(f"\n--- qwen-blood ({len(qb_ids)} tokens) ---\n{qb_text}")
     print(f"\n--- mlx-lm ({len(mlx_ids)} tokens) ---\n{mlx_text}")
 
-    min_len = min(len(qb_ids), len(mlx_ids))
-    first_diff = None
-    for i in range(min_len):
-        if qb_ids[i] != mlx_ids[i]:
-            first_diff = i
-            break
-
-    if first_diff is None and len(qb_ids) == len(mlx_ids):
-        if qb_text != mlx_text:
-            print(f"[FAIL] Decoded text differs for identical IDs: Blood {qb_text!r}, MLX {mlx_text!r}")
+    for label, blood, mlx in (("prompt", qb_prompt, mlx_prompt), ("generated", qb_ids, mlx_ids)):
+        if blood != mlx:
+            index = next((i for i, (a, b) in enumerate(zip(blood, mlx)) if a != b), min(len(blood), len(mlx)))
+            print(f"[FAIL] {label} token {index}: Blood {blood[index:index+1]}, MLX {mlx[index:index+1]}")
             return 1
-        print(f"\n[PASS] Exact 100% greedy token and text parity ({len(qb_ids)}/{len(mlx_ids)} tokens identical)!")
+    if qb_text == mlx_text:
+        print(f"[PASS] {len(qb_prompt)} prompt IDs, {len(qb_ids)} generated IDs and exact text match.")
         return 0
-
-    print(f"\n[FAIL] Token divergence at index {first_diff}: qwen-blood={qb_ids[:10]} vs mlx-lm={mlx_ids[:10]}")
+    print(f"[FAIL] Decoded text differs for identical IDs: Blood {qb_text!r}, MLX {mlx_text!r}")
     return 1
 
 

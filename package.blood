@@ -21,6 +21,7 @@ Package {
             "qb_op_embed_q4",
             "qb_op_rmsnorm",
             "qb_op_gemv_q4",
+            "qb_op_gemm_q4",
             "qb_op_swiglu",
             "qb_op_deltanet_conv",
             "qb_op_deltanet_step",

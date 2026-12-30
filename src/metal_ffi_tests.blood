@@ -84,6 +84,28 @@ test "Metal init, telemetry, and Q4 affine GEMV parity on M3 GPU" {
         }
         assert abs_f32(gpu_out[r.to_u64()] - ref_sum) < 1.0e-4
     }
+
+    // Nine tokens exercise a partial second token tile and padded output stride.
+    let batch_x = alloc_buf(9 * 64 * 4)?
+    let batch_y = alloc_buf(9 * 64 * 4)?
+    defer MetalC.release_buf(batch_x)
+    defer MetalC.release_buf(batch_y)
+    for token in 0u64..9u64 {
+        let row: Vec<f32> = []
+        for x in x_vec { row.push(x * (token + 1).to_f32()) }
+        write_f32(batch_x, token * 256, row)?
+        write_f32(batch_y, token * 256, gpu_out)?
+    }
+    assert MetalC.begin_graph() == 0
+    assert MetalC.op_gemm_q4(hw, 0, hs, 0, hb, 0, batch_x, 0, batch_y, 0, 8, 64, 64, 2, 1, 9, 64) == 0
+    assert MetalC.end_graph_sync() >= 0
+    let row: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for token in 0u64..9u64 {
+        read_f32(batch_y, token * 256, mut row.items.slice_mut(0, 8))?
+        for i in 0u64..8u64 {
+            assert abs_f32(row[i] - gpu_out[i] * (token + 2).to_f32()) < 1.0e-3
+        }
+    }
     }
 }
 

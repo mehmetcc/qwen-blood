@@ -185,25 +185,18 @@ pub fn serve_openai(
 
         model.reset_state()
         let next_tok: u32 = 0
-        let step_err: i32 = 0
-        for pi in 0u64..prompt_ids.len() {
-            let is_last = (pi + 1) == prompt_ids.len()
-            let (t, _, rc) = model.step_token_greedy(prompt_ids[pi], is_last)
-            if rc != 0 {
-                step_err = rc
-                break
-            }
-            if is_last {
-                if temperature > 0.0 {
-                    let read_res = try qwen_blood.metal_ffi.read_f32(model.scratch_buf, model.scratch.off_logits, mut logits_host.items.slice_mut(0, vocab_n))
-                    if read_res is .Err(_) {
-                        step_err = -200
-                        break
-                    }
-                    next_tok = sampler_st.sample(logits_host)
+        let (t, _, rc_prefill) = model.prefill(prompt_ids)
+        let step_err = rc_prefill
+        if step_err == 0 {
+            if temperature > 0.0 {
+                let read_res = try qwen_blood.metal_ffi.read_f32(model.scratch_buf, model.scratch.off_logits, mut logits_host.items.slice_mut(0, vocab_n))
+                if read_res is .Err(_) {
+                    step_err = -200
                 } else {
-                    next_tok = t
+                    next_tok = sampler_st.sample(logits_host)
                 }
+            } else {
+                next_tok = t
             }
         }
         if step_err != 0 {

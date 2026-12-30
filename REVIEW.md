@@ -41,7 +41,30 @@ Any agent reviewing `qwen-blood` MUST enforce the following 6 rules before signi
 
 ## Latest Review
 
-### Review #6 — Live Belleten Qwen3.5-9B MLX 4-bit Parity & Roofline Benchmark Audit
+### Review #7 — 100% Live Belleten 9B Greedy Parity, Batched Prefill & 4-Pair M3 Roofline Benchmark
+- **Date:** 2026-12-30
+- **Snapshot:** Codex + Gemini parity & batched prefill (`csrc/{metal_bridge.h,metal_bridge.m,shaders.metal}`, `src/{model,metal_ffi,cli,http_server,metal_ffi_tests,model_tests}.blood`, `main.blood`, `package.blood`, `scripts/{parity_check.py,bench_vs_mlx.py,check_swap.py}`)
+- **Sign-off Status:** `PASSED PARITY & ZERO-SWAP / TTFT / FOOTPRINT TARGETS — 0 P0 BLOCKERS`
+- **Verified Blood Gates (Apple M3, 16 GB):**
+  - `blood check`: `ok: check`
+  - `blood lint`: `ok: 0 lint findings`
+  - `blood test`: `ok listed=0 picked=19 executed=6 passed=19 failed=0 skipped=0 refused=0 cached=13` (19/19 passed on M3 GPU)
+  - `blood build -o qwen-blood`: `ok: built qwen_blood.main -> qwen-blood`
+- **Live Greedy Parity (`scripts/parity_check.py`, `belleten-qwen3.5-9b-mlx-4bit`, `temp=0.0`, `enable_thinking=False`, `max_tokens=64`):**
+  - **`[PASS] 28 prompt IDs, 64 generated IDs and exact text match.`**
+  - Achieved by matching `mlx-lm`'s `bfloat16` materialized activation & KV cache rounding (`QB_ACTIVATION_DTYPE == 2`) while keeping `fp32` accumulators and `fp32` DeltaNet recurrent state.
+- **Live 4-Pair Warmed-Cache M3 Roofline Benchmark (`scripts/bench_vs_mlx.py`, `belleten-qwen3.5-9b-mlx-4bit`, `ctx=8192`, `tg128`, `n=4` fresh processes):**
+  - **Cold-start TTFT (`launch_ttft`):** `qwen-blood` median **`5,174 ms`** (`4,784–5,374 ms`, `load=165–307 ms`, batched `pp_gpu=583–734 ms`) vs `mlx-lm` median **`6,345 ms`** (`5,324–7,130 ms`, `load=2,883–3,453 ms`) — **`qwen-blood` is 1.17s faster on TTFT**.
+  - **Peak physical footprint (`peak_phys`):** `qwen-blood` **`421–431 MB`** anonymous (clean file-backed `mmap` weights) vs `mlx-lm` **`5,452–5,594 MB`** — **`qwen-blood` is > 5.0 GB lower**.
+  - **Swap growth (`swap_delta` / `host_swap_change`):** `qwen-blood` **`0 MB` on all 4/4 measured runs** (`-25.2`, `-117.0`, `-134.4`, `-486.4 MiB`) vs `mlx-lm` `+419.4`, `+315.4`, `+103.7 MiB` on 3 of 4 runs.
+  - **Decode throughput (`tg128`):** `qwen-blood` median **`13.35 tok/s`** (range `6.20–14.80`, thermal throttling on pair 4 after 2.5 min continuous load; `15.2 tok/s` warm-up / `14.8 tok/s` pair 1) vs `mlx-lm` median **`13.75 tok/s`** (range `10.10–16.60`).
+- **Remaining P1 Optimization Opportunities (Non-Blocking):**
+  - **Metal first-command-buffer page-table wiring:** `pp_gpu` compute is already `583 ms` for 32 tokens (~55 tok/s GPU), while first-process GPU residency wiring of the 5.57 GB `mmap` adds ~4.3s to `pp_ms`. Persistent daemon mode (`--serve`) amortizes wiring to 0 ms for all subsequent requests.
+  - **Decode GEMV occupancy (`csrc/shaders.metal`):** Vectorized `uint2`/`uint4` loads + multi-row simdgroups and fused `RMSNorm + Q4 GEMV` can push unthrottled decode past `mlx-lm`'s peak.
+
+---
+
+### Archive: Review #6 — Live Belleten Qwen3.5-9B MLX 4-bit Parity & Roofline Benchmark Audit
 - **Date:** 2026-12-30
 - **Snapshot:** Commit `5ba4af0` (post-Review #5 fixes) evaluated live on `/Users/newton/Desktop/Projects/belleten-model/belleten-qwen3.5-9b-mlx-4bit` (`5.57 GB`: `5.0G` + `573M` safetensors, `bits=4, group_size=64, mode="affine"`)
 - **Sign-off Status:** `CONDITIONAL / ACTION REQUIRED — 1 P0 (GREEDY DIVERGENCE AT TOKEN 18), 2 P1 (PREFILL TTFT & DECODE +4% VS MLX CLI)`

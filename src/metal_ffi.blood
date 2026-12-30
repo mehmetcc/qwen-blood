@@ -9,7 +9,7 @@ priv fn metal_err(msg: str) -> MetalError {
 }
 
 pub extern service MetalC {
-    fn init(shader_path: std.ffi.CStr) -> i32 = "qb_metal_init"
+    fn init(shader_path: std.ffi.CStr, activation_dtype: u32) -> i32 = "qb_metal_init"
     fn shutdown() = "qb_metal_shutdown"
 
     fn recommended_max_bytes() -> u64 = "qb_metal_recommended_max_bytes"
@@ -53,6 +53,16 @@ pub extern service MetalC {
         out_features: u32, in_features: u32,
         group_size: u32, scale_dtype: u32, add_residual: u32,
     ) -> i32 = "qb_op_gemv_q4"
+
+    fn op_gemm_q4(
+        w_buf: u32, w_off: u64,
+        s_buf: u32, s_off: u64,
+        b_buf: u32, b_off: u64,
+        x_buf: u32, x_off: u64,
+        out_buf: u32, out_off: u64,
+        out_features: u32, in_features: u32,
+        group_size: u32, scale_dtype: u32, add_residual: u32, tokens: u32, stride: u32,
+    ) -> i32 = "qb_op_gemm_q4"
 
     fn op_swiglu(
         gate_buf: u32, gate_off: u64,
@@ -117,12 +127,12 @@ pub extern service MetalC {
     ) -> i32 = "qb_op_argmax"
 }
 
-pub fn init_metal(shader_path: str) needs { MetalC } fails { MetalError } {
+pub fn init_metal(shader_path: str, activation_dtype: u32 = 0) needs { MetalC } fails { MetalError } {
     provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(shader_path) catch {
             std.Malformed { .. } => fail metal_err("shader_path contains interior NUL")
         }
-        let rc = MetalC.init(cs)
+        let rc = MetalC.init(cs, activation_dtype)
         if rc != 0 {
             fail metal_err("qb_metal_init failed with code $rc for $shader_path")
         }

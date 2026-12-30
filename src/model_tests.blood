@@ -139,6 +139,14 @@ test "synthetic 2-layer hybrid Qwen3.5 end-to-end forward and zero-alloc decode"
         assert tok1 < 64
         assert m.pos == 2
 
+        m.reset_state()
+        let prompt: Vec<u32> = []
+        for _ in 0u32..35u32 { prompt.push(1) }
+        let (prefilled, _, prefill_rc) = m.prefill(prompt)
+        assert prefill_rc == 0
+        assert m.pos == 35
+        assert prefilled == tok0
+
         // Verify OOB token_id and OOB pos guards fail cleanly without GPU dispatch
         let (_, _, rc_oob_tok) = m.step_token_greedy(999, true)
         assert rc_oob_tok == -101

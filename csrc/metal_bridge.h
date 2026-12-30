@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 // Lifecycle & Shader Compilation
-int32_t qb_metal_init(const char* shader_path);
+int32_t qb_metal_init(const char* shader_path, uint32_t activation_dtype);
 void    qb_metal_shutdown(void);
 
 // Memory & Swap Telemetry (macOS M3 16 GB SSD-health guard)
@@ -49,6 +49,15 @@ int32_t qb_op_gemv_q4(
     uint32_t out_buf, uint64_t out_off,
     uint32_t out_features, uint32_t in_features,
     uint32_t group_size, uint32_t scale_dtype, uint32_t add_residual);
+
+int32_t qb_op_gemm_q4(
+    uint32_t w_buf, uint64_t w_off,
+    uint32_t s_buf, uint64_t s_off,
+    uint32_t b_buf, uint64_t b_off,
+    uint32_t x_buf, uint64_t x_off,
+    uint32_t out_buf, uint64_t out_off,
+    uint32_t out_features, uint32_t in_features,
+    uint32_t group_size, uint32_t scale_dtype, uint32_t add_residual, uint32_t tokens, uint32_t stride);
 
 int32_t qb_op_swiglu(
     uint32_t gate_buf, uint64_t gate_off,
