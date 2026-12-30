@@ -41,7 +41,40 @@ Any agent reviewing `qwen-blood` MUST enforce the following 6 rules before signi
 
 ## Latest Review
 
-### Review #5 remediation — 2026-12-30
+### Review #6 — Live Belleten Qwen3.5-9B MLX 4-bit Parity & Roofline Benchmark Audit
+- **Date:** 2026-12-30
+- **Snapshot:** Commit `5ba4af0` (post-Review #5 fixes) evaluated live on `/Users/newton/Desktop/Projects/belleten-model/belleten-qwen3.5-9b-mlx-4bit` (`5.57 GB`: `5.0G` + `573M` safetensors, `bits=4, group_size=64, mode="affine"`)
+- **Sign-off Status:** `CONDITIONAL / ACTION REQUIRED — 1 P0 (GREEDY DIVERGENCE AT TOKEN 18), 2 P1 (PREFILL TTFT & DECODE +4% VS MLX CLI)`
+- **Verified Blood Gates (Apple M3, 16 GB):**
+  - `blood check`: `ok: check`
+  - `blood lint`: `ok: 0 lint findings`
+  - `blood test`: `ok listed=0 picked=19 executed=6 passed=19 failed=0 skipped=0 refused=0 cached=13` (19/19 passed on M3 GPU)
+  - `blood build -o qwen-blood`: `ok: built qwen_blood.main -> qwen-blood`
+- **Live Parity Result (`scripts/parity_check.py`, `temp=0.0`, `enable_thinking=False`, `max_tokens=64`):**
+  - Prompt: `'Türkiye Cumhuriyeti ne zaman kuruldu? Kısaca açıkla.'`
+  - Both engines encoded identically and matched **bit-for-bit for the first 18 consecutive generated tokens** (`Türkiye Cumhuriyeti, **29 Ekim 1923** tarihinde `).
+  - **Diverged at token index 18:** `qwen-blood` generated `Ankara'da ilan edilerek kurulmuştur...` vs `mlx-lm` generated `resmen kurulmuştur...` (fluent Turkish on both, exit code `1`).
+- **Live Head-to-Head Apple M3 Roofline Benchmarks (`belleten-qwen3.5-9b-mlx-4bit`, `ctx=8192`, `tg128`, `temp=0.0`):**
+  - **Warm uncontended `qwen-blood --bench`:**
+    - `load=147ms`, `pp=32tok (5850ms, 5.4 tok/s)`, `in_process_ttft=5998ms`
+    - `tg=127steps/128tok (7751ms, gpu=7617ms, 16.3 tok/s, ~88.8 GB/s = 88% of 100 GB/s M3 roofline)`
+    - `peak_phys=417MB` (clean file-backed `mmap` weights), `swap_delta=242MB` (host baseline `17,877 MB` -> `18,120 MB` swap)
+  - **Warm uncontended standalone `.venv/bin/mlx_lm.generate` CLI (`/usr/bin/time -l`):**
+    - `Prompt: 30 tokens, 76.919 tok/s` (note: CLI defaulted to `enable_thinking=True`; `32` tokens with `enable_thinking=False`)
+    - `Generation: 128 tokens, 16.999 tok/s` (~92.6 GB/s = 93% of 100 GB/s M3 roofline)
+    - `Peak memory: 5.277 GB` (`5,851,861,672` B = `5,581 MB` peak memory footprint via `/usr/bin/time -l`), `real=12.47s`, `swap_delta=279MB` (`18,120 MB` -> `18,399 MB`)
+  - **Head-to-head `scripts/bench_vs_mlx.py` (cold cache on `qwen-blood` first, warm cache on `mlx-lm` second):**
+    - `qwen-blood`: `load=155ms`, `pp=32tok (18782ms, 1.7 tok/s)`, `tg=14.6 tok/s (~79.5 GB/s = 79% roofline)`, `peak_phys=406MB`
+    - `mlx-lm`: `load=3120ms`, `pp=32tok (1074ms, 29.8 tok/s)`, `tg=14.4 tok/s (~78.4 GB/s = 78% roofline)`, `peak_phys=5595MB`, `cold_ttft=6215.2ms`
+- **Actionable Findings:**
+  - **[P0] Exact greedy (`temp=0.0`) token divergence at token 18 (`src/model.blood`, `csrc/shaders.metal`):** First 18 tokens match `mlx-lm` bit-for-bit, then diverge on a likely near-tie logit (`Ankara'da` vs `resmen`). Reproduce with `.venv/bin/python scripts/parity_check.py --binary ./qwen-blood --model /Users/newton/Desktop/Projects/belleten-model/belleten-qwen3.5-9b-mlx-4bit --max-tokens 64`. Profile per-layer activation / logit diff against `mlx-lm` (`bf16` vs `fp32` intermediate rounding, `fp16` vs `bf16` KV cache, or `normalize_qk`/`softplus` eps).
+  - **[P1] Token-by-token prefill destroys cold-start TTFT (`src/model.blood:563`, `csrc/shaders.metal`):** Despite **21× faster model load** (`147 ms` vs `3,120 ms`), `pp32` takes `5,850 ms` (`5.4 tok/s`) vs `mlx_lm.generate`'s `76.9 tok/s` (`~390 ms`), causing `5,998 ms` TTFT instead of `< 1,000 ms`. Implement batched prefill GEMM (`gemm_q4_affine` for `T > 1`) + single-command-buffer prefill.
+  - **[P1] Decode throughput (`16.3 tok/s`, 88% BW) trails standalone `mlx_lm.generate` (`17.0 tok/s`, 93% BW) by 4% (`csrc/shaders.metal:136-180`):** Optimize `gemv_q4_affine` with coalesced `uint2`/`uint4` loads, multi-row simdgroups, and fused `RMSNorm + Q4 GEMV` to exceed `17.0 tok/s` (>92% roofline).
+  - **[P2] Swap delta verification under low background pressure:** Both engines triggered ~242–279 MB system-wide swap delta because the 16 GB host was already at 17.9 GB swap used (`qwen-blood` peak anonymous footprint was only `417 MB` vs `mlx_lm.generate`'s `5,581 MB` — a **5.16 GB** reduction!). Re-verify 0 MB swap growth on a clean-host multi-turn 8K run.
+
+---
+
+### Archive: Review #5 remediation — 2026-12-30
 
 All six P1 and seven P2 findings below have implementation changes. Live 9B parity and roofline sign-off remain open under PLAN.md R9.
 
